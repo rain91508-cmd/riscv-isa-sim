@@ -1,0 +1,5 @@
+*.elf
+*.so
+fs_words.h
+vs_words.h
+diff.log
