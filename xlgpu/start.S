@@ -27,6 +27,10 @@ _start:
 1:  j       1b
 
     .section .text.start
+    // The handler must be 4-byte aligned: mtvec's low two bits are the
+    // trap mode, so a handler at 4k+2 silently vectors traps elsewhere
+    // (bitten by the S3 tex_illegal tests, whose layout put it at +2).
+    .balign 4
 _trap_handler:
     li      t0, (0xEE << 1) | 1
     la      t1, tohost

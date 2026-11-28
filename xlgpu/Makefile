@@ -37,6 +37,20 @@ directed_%.elf: directed.c start.S link.ld
 	$(CLANG) $(CFLAGS) -DGROUP=$* directed.c start.S -o $@
 
 clean:
-	rm -f liblgpu.so harness.elf directed_*.elf fs_words.h vs_words.h
+	rm -f liblgpu.so harness.elf directed_*.elf fs_words.h vs_words.h tex_harness.elf tex_illegal_*.elf tex_cases.h
 
-.PHONY: all directed clean
+# --- S3 tex targets -------------------------------------------------------
+TEX_CFLAGS := $(CFLAGS) -I stub_include -I/Local/chenpeng/lgpu/tests/workloads
+
+tex_cases.h: tex_gen.py tex_oracle.py tex_cases_def.py
+	python3 tex_gen.py > $@
+
+tex_harness.elf: tex_harness.c start.S link.ld tex_cases.h
+	$(CLANG) $(TEX_CFLAGS) tex_harness.c start.S -o $@
+
+tex_illegal_%.elf: tex_illegal.c start.S link.ld
+	$(CLANG) $(TEX_CFLAGS) -DCASE=$* tex_illegal.c start.S -o $@
+
+tex: tex_harness.elf tex_illegal_1.elf tex_illegal_2.elf tex_illegal_3.elf
+
+.PHONY: all directed clean tex
