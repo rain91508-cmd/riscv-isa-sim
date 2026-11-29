@@ -14,7 +14,11 @@
 //             RT index, rd-field = first of 4 consecutive f-regs (r,g,b,a)
 //   zwrite:   custom-1, funct7=0x02, funct3=1; rd-field = depth f-reg
 //   tex.sample / tex.sample.lod (S3): custom-1 tex group below.
-//   CSRs: laneid 0x8C0, tid.x/y/z 0x8C1-0x8C3, wgid 0x8C4-0x8C6,
+//   CSRs: laneid 0x8C0, tid.x/y/z 0x8C1-0x8C3, wgid 0x8C4-0x8C6
+//         (S4: tid/wgid are backed by RW launch-state slots so the
+//         harness, acting as the CS launcher, can program the
+//         invocation identity before each kernel call; all other
+//         identity CSRs stay constant lane-0 values),
 //         wgsize 0x8C7-0x8C9, gridsize 0x8CA-0x8CC, warpid 0x8CD,
 //         coreid 0x8CE, sliceid 0x8CF, pix.x 0x8D0, pix.y 0x8D1,
 //         primid 0x8D2, sampleid 0x8D3, facing 0x8D4, helper 0x8D5,
@@ -171,6 +175,13 @@ reg_t do_zwrite(processor_t* p, insn_t insn, reg_t pc) {
 //   mip LINEAR -> lod clamped to levels-1; levels floor/ceil sampled
 //                  with min_filter and blended lerp(frac, c0, c1).
 // ---------------------------------------------------------------------------
+
+// S4 CS launch identity: the values the tid.x/y/z (0x8C1-0x8C3) and
+// wgid.x/y/z (0x8C4-0x8C6) CSRs return. The harness writes them before
+// each kernel invocation (gid = wgid.x * wgsize.x + tid.x in the
+// kernel's own arithmetic); they reset to lane-0 / workgroup-0.
+reg_t g_tid_x = 0, g_tid_y = 0, g_tid_z = 0;
+reg_t g_wgid_x = 0, g_wgid_y = 0, g_wgid_z = 0;
 
 reg_t g_imgtab_base = 0, g_imgtab_bytes = 0;
 reg_t g_samptab_base = 0, g_samptab_bytes = 0;
@@ -446,18 +457,22 @@ class xlgpu_t : public extension_t {
   }
 
   std::vector<csr_t_p> get_csrs(processor_t& proc) const override {
-    // Lane-0 values: every per-lane identity reads 0; warpwidth = 32.
+    // Lane-0 values by default: identity CSRs read 0 unless the
+    // harness programmed the launch identity; warpwidth = 32.
     std::vector<csr_t_p> csrs;
     auto add = [&](reg_t addr, reg_t val) {
       csrs.push_back(std::make_shared<xlgpu_const_csr_t>(&proc, addr, val));
     };
     add(0x8C0, 0);  // lgpu.laneid
-    add(0x8C1, 0);  // lgpu.tid.x
-    add(0x8C2, 0);  // lgpu.tid.y
-    add(0x8C3, 0);  // lgpu.tid.z
-    add(0x8C4, 0);  // lgpu.wgid.x
-    add(0x8C5, 0);  // lgpu.wgid.y
-    add(0x8C6, 0);  // lgpu.wgid.z
+    // tid / wgid: harness-programmed launch identity (S4, see the
+    // g_tid_* / g_wgid_* slots above); reads return the programmed
+    // invocation's coordinates, writes are the launcher's prerogative.
+    csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8C1, &g_tid_x));
+    csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8C2, &g_tid_y));
+    csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8C3, &g_tid_z));
+    csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8C4, &g_wgid_x));
+    csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8C5, &g_wgid_y));
+    csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8C6, &g_wgid_z));
     add(0x8C7, 32); // lgpu.wgsize.x (one warp)
     add(0x8C8, 1);  // lgpu.wgsize.y
     add(0x8C9, 1);  // lgpu.wgsize.z

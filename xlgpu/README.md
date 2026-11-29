@@ -176,3 +176,31 @@ stdout lines. S3 result: 38/38 bit-exact, 3/3 illegal traps.
 This is the same texture generator, descriptor formats, and
 gallium-mirrored math the Mesa side uses, so the Spike oracle and the
 Mesa quad gate (a separate milestone task) are directly comparable.
+
+## S4 SAXPY compute differential (`cs_harness.c`)
+
+The tid.x/y/z (0x8C1-0x8C3) and wgid.x/y/z (0x8C4-0x8C6) CSRs are
+backed by RW launch-state slots in `xlgpu.cc` (same mechanism as the
+0x8F1-0x8F4 descriptor-table CSRs, but at the ISA addresses, because
+compute kernels read them with csrr): the harness, acting as the CS
+launcher, programs the invocation identity before each kernel call.
+All other identity CSRs remain constant lane-0 values.
+
+`make cs && ./run_cs.sh` builds `cs_harness.elf`, which runs the Mesa
+scalar NIR translator's exact 46-word SAXPY kernel (y = a*x + y,
+a = 1.375f, N = 1048576, workgroup 256) one invocation at a time.
+`cs_gen.py` generates `cs_cases.h` (gitignored, like `tex_cases.h`)
+from the Mesa sim run log's `lp_lgpu: CS words:` line and the golden
+`saxpy_out.bin`. The guest mirrors the section-9 launch ABI: param
+block qword 32 = push-constant buffer pointer ({a, n}), qword 33 =
+descriptor heap pointer (16 B {base, num_elements} descriptors, X at
+heap+0, Y at heap+16); `cs_tramp.S` supplies the per-lane stack and
+restores sp after endpgm returns via ra. Inputs are the full
+1 Mi-element `compute_pattern.h` arrays (streams 1/2), so collateral
+damage is checked over every element with position-weighted splitmix
+hashes that must move by exactly the one expected element.
+
+Cases: gid 0, 1, 31, 32, 255, 256, 4095, 1048575 (warp-edge,
+workgroup-edge, and last-element), plus gid == n == 1048576, whose
+bgeu guard must skip the store. S4 result: 8/8 bit-exact against the
+golden, guard case clean, zero collateral writes (exit 0).

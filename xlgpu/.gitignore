@@ -4,4 +4,5 @@ fs_words.h
 vs_words.h
 diff.log
 tex_cases.h
+cs_cases.h
 __pycache__/
