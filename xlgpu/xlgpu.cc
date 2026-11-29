@@ -14,6 +14,10 @@
 //             RT index, rd-field = first of 4 consecutive f-regs (r,g,b,a)
 //   zwrite:   custom-1, funct7=0x02, funct3=1; rd-field = depth f-reg
 //   tex.sample / tex.sample.lod (S3): custom-1 tex group below.
+//   SFU (S5): custom-0, funct7 0x20-0x26 (rcp/rsqrt/sqrt.approx/
+//             sin/cos/exp2/log2), funct3=0, rs2=0, rd/rs1 f-regs;
+//             algorithms per docs/SFU_Algorithms.md (see the S5
+//             block below).
 //   CSRs: laneid 0x8C0, tid.x/y/z 0x8C1-0x8C3, wgid 0x8C4-0x8C6
 //         (S4: tid/wgid are backed by RW launch-state slots so the
 //         harness, acting as the CS launcher, can program the
@@ -51,6 +55,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #include "trap.h"
 
 namespace {
@@ -417,6 +422,282 @@ reg_t do_tex(processor_t* p, insn_t insn, reg_t pc) {
   return pc + 4;
 }
 
+// ---------------------------------------------------------------------------
+// S5: SFU approximations (custom-0, funct7 0x20-0x26, funct3=0, rs2=0;
+// rd/rs1 are f-register numbers). The algorithms are the D-ISA-12
+// contract algorithms of /Local/chenpeng/lgpu/docs/SFU_Algorithms.md,
+// ported op-for-op from the Mesa interpreter's verified C helper block
+// (lp_lgpu_interp.c, fork commit 962faf2) and re-verified here against
+// tools/sfu_ref.py by the directed differential (see sfu_harness.c /
+// sfu_diff.py). Every step is one f32 operation (RNE, single-rounded
+// fmaf); no double precision anywhere. Canonical NaN is 0x7FC00000.
+//
+// FTZ/DAZ: the Mesa side found the driver thread's MXCSR FTZ/DAZ bits
+// silently flushing denormals inside these helpers (log2/sin returning
+// the x==0 result for all denormal inputs). Spike's own process does
+// not set FTZ/DAZ (default MXCSR 0x1F80), but the extlib shares the
+// host process with whatever loads it, so do_sfu clears FTZ (0x8000)
+// and DAZ (0x0040) for the duration of each SFU execution and restores
+// the caller's MXCSR on exit -- the same discipline as the Mesa side.
+// Denormal-sensitive steps are additionally bit-exact by construction:
+// the scalings are by exact powers of two and the final exp2 denormal
+// scaling rounds exactly once, as the doc specifies.
+// FP contraction: contractible a*b+c patterns are split across
+// separate statements below so no compiler fma contraction can change
+// a rounding step (the extlib is built without -ffp-contract=off
+// because the S3 tex paths rely on the existing flags).
+// ---------------------------------------------------------------------------
+
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+struct sfu_mxcsr_guard_t {
+  unsigned saved;
+  sfu_mxcsr_guard_t() : saved(_mm_getcsr()) { _mm_setcsr(saved & ~0x8040u); }
+  ~sfu_mxcsr_guard_t() { _mm_setcsr(saved); }
+};
+#else
+struct sfu_mxcsr_guard_t {
+  sfu_mxcsr_guard_t() {}
+};
+#endif
+
+constexpr uint32_t SFU_CANON_NAN = 0x7FC00000u;
+constexpr uint32_t SFU_INF_BITS = 0x7F800000u;
+
+uint32_t sfu_bits(float f) {
+  uint32_t b;
+  memcpy(&b, &f, 4);
+  return b;
+}
+
+float sfu_float(uint32_t b) {
+  float f;
+  memcpy(&f, &b, 4);
+  return f;
+}
+
+// Bit pattern of 2^k for -149 <= k <= 127 (exact).
+uint32_t sfu_pow2_bits(int k) {
+  if (k >= -126) return (uint32_t)(k + 127) << 23;
+  return 1u << (k + 149);
+}
+
+// Horner in fma form: p = c_n; p = fmaf(p, x, c_i) descending.
+// Coefficients are given lowest-degree first as f32 bit patterns.
+float sfu_horner(const uint32_t* coef, unsigned n, float x) {
+  float p = sfu_float(coef[n - 1]);
+  for (int i = (int)n - 2; i >= 0; i--) p = fmaf(p, x, sfu_float(coef[i]));
+  return p;
+}
+
+const uint32_t sfu_exp2_coefs[7] = {0x3F800000u, 0x3F317219u, 0x3E75FDF0u,
+                                    0x3D635716u, 0x3C1D94F2u, 0x3AAFC47Fu,
+                                    0x3922363Fu};
+const uint32_t sfu_log2_coefs[6] = {0x4038AA3Bu, 0x3F76384Fu, 0x3F13BB62u,
+                                    0x3ED30CFDu, 0x3EA3CC70u, 0x3E90D7D3u};
+const uint32_t sfu_sin_coefs[7] = {0x3F800000u, 0xBE2AAAABU, 0x3C088889u,
+                                   0xB9500CFFu, 0x3638EE84u, 0xB2D702C7u,
+                                   0x2F297305u};
+const uint32_t sfu_cos_coefs[7] = {0x3F800000u, 0xBF000000u, 0x3D2AAAABU,
+                                   0xBAB60B5Du, 0x37D00BE2u, 0xB493C636u,
+                                   0x3108CDF7u};
+
+bool sfu_is_nan(uint32_t bits) {
+  return ((bits >> 23) & 0xFF) == 0xFF && (bits & 0x7FFFFF) != 0;
+}
+
+// 1/x for a finite positive f32 bit pattern (not zero).
+uint32_t sfu_rcp_positive(uint32_t a) {
+  uint32_t x = a;
+  uint32_t out_scale = 0;
+  if (a < 0x00800000u) {  // denormal input
+    x = sfu_bits(sfu_float(x) * sfu_float(sfu_pow2_bits(64)));
+    out_scale = sfu_pow2_bits(64);
+  } else if (a >= 0x7E800000u) {  // x >= 2^126: result denormal-range
+    x = sfu_bits(sfu_float(x) * sfu_float(sfu_pow2_bits(-64)));
+    out_scale = sfu_pow2_bits(-64);
+  }
+  float y = sfu_float(0x7EF311C7u - x);  // seed bit trick
+  const float nx = -sfu_float(x);
+  for (int i = 0; i < 3; i++) y = y * fmaf(nx, y, 2.0f);
+  if (out_scale) y = y * sfu_float(out_scale);
+  return sfu_bits(y);
+}
+
+uint32_t sfu_rcp(uint32_t bits) {
+  if (sfu_is_nan(bits)) return SFU_CANON_NAN;
+  const uint32_t sign = bits & 0x80000000u;
+  const uint32_t a = bits & 0x7FFFFFFFu;
+  if (a == SFU_INF_BITS) return sign;               // rcp(+-inf) = +-0
+  if (a == 0) return sign | SFU_INF_BITS;           // rcp(+-0) = +-inf
+  return sign | sfu_rcp_positive(a);
+}
+
+// 1/sqrt(x) for a finite positive f32 bit pattern (not zero).
+uint32_t sfu_rsqrt_positive(uint32_t a) {
+  uint32_t x = a;
+  uint32_t out_scale = 0;
+  if (a < 0x00800000u) {  // denormal input
+    x = sfu_bits(sfu_float(x) * sfu_float(sfu_pow2_bits(64)));
+    out_scale = sfu_pow2_bits(32);
+  } else if (a >= 0x7E800000u) {  // x >= 2^126: seed degrades at the top
+    x = sfu_bits(sfu_float(x) * sfu_float(sfu_pow2_bits(-64)));
+    out_scale = sfu_pow2_bits(-32);
+  }
+  float y = sfu_float(0x5F3759DFu - (x >> 1));  // seed bit trick
+  const float h = 0.5f * sfu_float(x);          // exact
+  const float nh = -h;
+  for (int i = 0; i < 4; i++) {
+    const float t = y * y;
+    y = y * fmaf(nh, t, 1.5f);
+  }
+  if (out_scale) y = y * sfu_float(out_scale);
+  return sfu_bits(y);
+}
+
+uint32_t sfu_rsqrt(uint32_t bits) {
+  if (sfu_is_nan(bits)) return SFU_CANON_NAN;
+  const uint32_t sign = bits & 0x80000000u;
+  const uint32_t a = bits & 0x7FFFFFFFu;
+  if (a == 0) return sign | SFU_INF_BITS;  // rsqrt(+-0) = +-inf
+  if (sign) return SFU_CANON_NAN;          // x < 0 (incl. -inf)
+  if (a == SFU_INF_BITS) return 0;         // rsqrt(+inf) = +0
+  return sfu_rsqrt_positive(a);
+}
+
+uint32_t sfu_sqrt_approx(uint32_t bits) {
+  if (sfu_is_nan(bits)) return SFU_CANON_NAN;
+  const uint32_t sign = bits & 0x80000000u;
+  const uint32_t a = bits & 0x7FFFFFFFu;
+  if (a == 0) return bits;                 // sqrt(+-0) = +-0
+  if (sign) return SFU_CANON_NAN;          // x < 0 (incl. -inf)
+  if (a == SFU_INF_BITS) return SFU_INF_BITS;  // sqrt(+inf) = +inf
+  const float fx = sfu_float(bits);
+  const float r = sfu_float(sfu_rsqrt_positive(a));
+  float s = fx * r;
+  const float e = fmaf(-s, s, fx);         // residual
+  const float he = 0.5f * e;               // exact
+  s = fmaf(he, r, s);
+  return sfu_bits(s);
+}
+
+uint32_t sfu_exp2(uint32_t bits) {
+  if (sfu_is_nan(bits)) return SFU_CANON_NAN;
+  if (bits == SFU_INF_BITS) return SFU_INF_BITS;  // exp2(+inf) = +inf
+  if (bits == (0x80000000u | SFU_INF_BITS)) return 0;  // exp2(-inf) = +0
+  const float fx = sfu_float(bits);
+  if (fx >= 128.0f) return SFU_INF_BITS;
+  if (fx <= -150.0f) return 0;
+  int n = (int)nearbyintf(fx);  // RNE, exact here
+  const float f = fx - (float)n;  // exact
+  float p = sfu_horner(sfu_exp2_coefs, 7, f);
+  if (n == 128) {
+    p = p * 2.0f;
+    n = 127;
+  }
+  if (n >= -125) return sfu_bits(p * sfu_float(sfu_pow2_bits(n)));
+  // Denormal-result range: two exact scalings, one final rounding.
+  float q = p * sfu_float(sfu_pow2_bits(n + 64));
+  return sfu_bits(q * sfu_float(sfu_pow2_bits(-64)));
+}
+
+uint32_t sfu_log2(uint32_t bits) {
+  if (sfu_is_nan(bits)) return SFU_CANON_NAN;
+  const uint32_t sign = bits & 0x80000000u;
+  const uint32_t a = bits & 0x7FFFFFFFu;
+  if (a == 0) return 0x80000000u | SFU_INF_BITS;  // log2(+-0) = -inf
+  if (sign) return SFU_CANON_NAN;                 // x < 0 (incl. -inf)
+  if (a == SFU_INF_BITS) return SFU_INF_BITS;     // log2(+inf) = +inf
+  int e_adj = 0;
+  uint32_t xb = bits;
+  if (a < 0x00800000u) {  // denormal input
+    xb = sfu_bits(sfu_float(xb) * sfu_float(sfu_pow2_bits(32)));
+    e_adj = -32;
+  }
+  const uint32_t sig = xb & 0x7FFFFFu;
+  const int biased = (int)((xb >> 23) & 0xFF);
+  uint32_t m;
+  int e;
+  if (sig >= 0x3504F4u) {  // 1+f >= sqrt(2)
+    m = (126u << 23) | sig;  // m = (1+f)/2 in [sqrt(2)/2, 1)
+    e = biased - 127 + 1 + e_adj;
+  } else {
+    m = (127u << 23) | sig;  // m = 1+f in [1, sqrt(2))
+    e = biased - 127 + e_adj;
+  }
+  const float mf = sfu_float(m);
+  const float num = mf - 1.0f;        // exact (Sterbenz)
+  const float hi = mf + 1.0f;         // rounded
+  const float lo = mf - (hi - 1.0f);  // exact residual: hi + lo == m + 1
+  const float s0 = num / hi;
+  // One residual-corrected division step (split across statements so
+  // no fma contraction can merge the lo*s0 product into the fma).
+  float r = fmaf(-hi, s0, num);
+  const float los0 = lo * s0;
+  r = r - los0;
+  const float s = s0 + r / hi;
+  const float t = s * s;
+  const float q = sfu_horner(sfu_log2_coefs, 6, t);
+  return sfu_bits(fmaf(s, q, (float)e));
+}
+
+// Fold |x| in (pi/2, pi] to pi - |x| (exact, Sterbenz); *swapped set.
+// For |x| > pi (outside the specified domain) this still mirrors
+// sfu_ref.py exactly: y = PI - a goes negative and the same f32 steps
+// follow, so the differential can compare those inputs too.
+float sfu_trig_fold(uint32_t a, bool* swapped) {
+  if (a > 0x3FC90FDBU) {  // |x| > f32(pi/2)
+    *swapped = true;
+    return sfu_float(0x40490FDBU) - sfu_float(a);
+  }
+  *swapped = false;
+  return sfu_float(a);
+}
+
+uint32_t sfu_sin(uint32_t bits) {
+  const uint32_t a = bits & 0x7FFFFFFFu;
+  if (a >= SFU_INF_BITS) return SFU_CANON_NAN;  // NaN or +-inf
+  bool swapped;
+  const float y = sfu_trig_fold(a, &swapped);
+  const float t = y * y;
+  const float r = y * sfu_horner(sfu_sin_coefs, 7, t);
+  return (bits & 0x80000000u) | sfu_bits(r);
+}
+
+uint32_t sfu_cos(uint32_t bits) {
+  const uint32_t a = bits & 0x7FFFFFFFu;
+  if (a >= SFU_INF_BITS) return SFU_CANON_NAN;  // NaN or +-inf
+  bool swapped;
+  const float y = sfu_trig_fold(a, &swapped);
+  const float t = y * y;
+  float r = sfu_horner(sfu_cos_coefs, 7, t);
+  if (swapped) r = -r;  // cos(pi - a) = -cos(a)
+  return sfu_bits(r);
+}
+
+reg_t do_sfu(processor_t* p, insn_t insn, reg_t pc) {
+  uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
+  if (funct7 < 0x20 || funct7 > 0x26 || insn.funct3() != 0 ||
+      insn.rs2() != 0)
+    tex_illegal(insn);
+  sfu_mxcsr_guard_t guard;  // FTZ/DAZ cleared for the helpers (above)
+  uint32_t in = f32(p->get_state()->FPR[insn.rs1()]).v;
+  uint32_t out;
+  const char* name;
+  switch (funct7) {
+    case 0x20: out = sfu_rcp(in); name = "rcp"; break;
+    case 0x21: out = sfu_rsqrt(in); name = "rsqrt"; break;
+    case 0x22: out = sfu_sqrt_approx(in); name = "sqrt.approx"; break;
+    case 0x23: out = sfu_sin(in); name = "sin"; break;
+    case 0x24: out = sfu_cos(in); name = "cos"; break;
+    case 0x25: out = sfu_exp2(in); name = "exp2"; break;
+    default:   out = sfu_log2(in); name = "log2"; break;
+  }
+  p->get_state()->FPR.write(insn.rd(), freg(f32(out)));
+  fprintf(stdout, "XLgpu sfu.%s in=0x%08x out=0x%08x\n", name, in, out);
+  return pc + 4;
+}
+
 }  // namespace
 
 class xlgpu_t : public extension_t {
@@ -441,6 +722,15 @@ class xlgpu_t : public extension_t {
       // tex group (S3): (funct7 & 0x1F) == 0x03 on custom-1; aux bits
       // [31:30] are masked out and validated in do_tex, as is funct3.
       {0x0600002B, 0x3E00007F, do_tex, do_tex, do_tex, do_tex, do_tex, do_tex, do_tex, do_tex},
+      // SFU group (S5): custom-0 funct7 0x20-0x26, funct3=0, rs2=0
+      // (mask covers funct7, rs2, funct3, opcode); do_sfu re-checks.
+      {0x4000000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
+      {0x4200000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
+      {0x4400000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
+      {0x4600000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
+      {0x4800000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
+      {0x4A00000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
+      {0x4C00000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
     };
     return insns;
   }
@@ -453,6 +743,13 @@ class xlgpu_t : public extension_t {
       new disasm_insn_t("rtwrite", 0x0400002B, 0xFE00707F, {}),
       new disasm_insn_t("zwrite", 0x0400102B, 0xFE00707F, {}),
       new disasm_insn_t("tex.sample", 0x0600002B, 0x3E00707F, {}),
+      new disasm_insn_t("sfu.rcp", 0x4000000B, 0xFFF0707F, {}),
+      new disasm_insn_t("sfu.rsqrt", 0x4200000B, 0xFFF0707F, {}),
+      new disasm_insn_t("sfu.sqrt.approx", 0x4400000B, 0xFFF0707F, {}),
+      new disasm_insn_t("sfu.sin", 0x4600000B, 0xFFF0707F, {}),
+      new disasm_insn_t("sfu.cos", 0x4800000B, 0xFFF0707F, {}),
+      new disasm_insn_t("sfu.exp2", 0x4A00000B, 0xFFF0707F, {}),
+      new disasm_insn_t("sfu.log2", 0x4C00000B, 0xFFF0707F, {}),
     };
   }
 

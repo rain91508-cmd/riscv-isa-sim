@@ -204,3 +204,38 @@ Cases: gid 0, 1, 31, 32, 255, 256, 4095, 1048575 (warp-edge,
 workgroup-edge, and last-element), plus gid == n == 1048576, whose
 bgeu guard must skip the store. S4 result: 8/8 bit-exact against the
 golden, guard case clean, zero collateral writes (exit 0).
+
+## S5 SFU extension (`sfu.*`)
+
+`xlgpu.cc` also decodes the custom-0 SFU group: funct7 0x20-0x26
+(`sfu.rcp` / `sfu.rsqrt` / `sfu.sqrt.approx` / `sfu.sin` / `sfu.cos` /
+`sfu.exp2` / `sfu.log2`), funct3=0, rs2=0, rd/rs1 are f-register
+numbers; any other funct7/funct3/rs2 combination on those encodings
+traps as illegal instruction. Semantics are the D-ISA-12 contract
+algorithms of `/Local/chenpeng/lgpu/docs/SFU_Algorithms.md` exactly
+(same iteration counts, scalings, coefficient bit patterns, special
+cases, canonical NaN 0x7FC00000), ported from the Mesa interpreter's
+verified C helper block in `lp_lgpu_interp.c` and re-verified here
+against `tools/sfu_ref.py`.
+
+FTZ/DAZ: the Mesa side found the driver thread's MXCSR FTZ/DAZ bits
+silently flushing denormals inside these helpers. Spike's process
+does not set FTZ/DAZ (default MXCSR), but the extlib shares the host
+process, so `do_sfu` clears FTZ+DAZ for each SFU execution and
+restores the caller's MXCSR on exit, exactly as the Mesa side does;
+the differential's denormal inputs (smallest/largest denormals for
+every op, the log2 denormal band, exp2's denormal-result range) all
+pass bit-exact, which is the empirical check on the Spike side.
+
+Tests: `make sfu && ./run_sfu.sh` builds `sfu_harness.elf`, which
+executes each op over its generated case array (`sfu_cases.h`, from
+`sfu_gen.py`, fixed seed: all special patterns, the doc section-9
+worst-case bit patterns, range-boundary values with ULP neighbors,
+and >= 4096 pseudo-random in-domain inputs per op; sin/cos also get
+256 out-of-domain inputs each, tallied separately by the differ --
+outside [-pi, pi] is outside the contract, but sfu_ref.py's fold
+still defines the result and the extlib mirrors it, so they are
+compared too). The guest writes result bits back to memory; the
+extlib's per-case stdout lines are checked bit-for-bit against
+`tools/sfu_ref.py` by `sfu_diff.py`. S5 result: see the S5 report;
+per-op counts are printed by `sfu_diff.py`.

@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""sfu_gen.py -- generate sfu_cases.h for the S5 SFU differential.
+
+Deterministic (fixed seed). Per op: all special patterns, the
+SFU_Algorithms.md section-9 measured worst-case bit patterns,
+range-boundary values with ULP neighbors, plus >= 4096 pseudo-random
+inputs from the op's meaningful domain (sin/cos additionally get a
+modest out-of-domain sample, classified separately by sfu_diff.py).
+Instruction words come from the lgpu repo's isa/lgpu_isa.py enc_sfu.
+"""
+import random
+import struct
+import sys
+
+sys.path.insert(0, "/Local/chenpeng/lgpu/isa")
+from lgpu_isa import enc_sfu  # noqa: E402
+
+SEED = 20261129
+OPS = ["sfu.rcp", "sfu.rsqrt", "sfu.sqrt.approx", "sfu.sin", "sfu.cos",
+       "sfu.exp2", "sfu.log2"]
+
+
+def bits(f):
+    return struct.unpack("<I", struct.pack("<f", f))[0]
+
+
+def neighbors(b, n=2):
+    out = []
+    for d in range(-n, n + 1):
+        v = b + d
+        if 0 <= v <= 0xFFFFFFFF:
+            out.append(v)
+    return out
+
+
+SPECIALS = [
+    0x00000000, 0x80000000,  # +-0
+    0x3F800000, 0xBF800000,  # +-1
+    0x7F800000, 0xFF800000,  # +-inf
+    0x7FC00000, 0x7F800001, 0xFFC00000, 0x7FFFFFFF, 0xFFFFFFFF,  # NaNs
+    0x00000001, 0x80000001,  # smallest denormals
+    0x007FFFFF, 0x807FFFFF,  # largest denormals
+    0x00800000, 0x80800000,  # FLT_MIN (smallest normal)
+    0x7F7FFFFF, 0xFF7FFFFF,  # FLT_MAX
+    0x3F000000, 0xBF000000,  # +-0.5
+    0x40000000, 0xC0000000,  # +-2
+]
+
+WORST = {  # SFU_Algorithms.md section 9 (exact-recheck column)
+    "sfu.rcp": [0x03000078],
+    "sfu.rsqrt": [0x03E09F84, 0x7F7FFFFE],
+    "sfu.sqrt.approx": [0x005E61B7],
+    "sfu.exp2": [0x348A7FAB, 0xB48A7FAB],
+    "sfu.log2": [0x3F367E04],
+    "sfu.sin": [0x3FC7B075, 0xBFC7B075],
+    "sfu.cos": [0x3FDA709D, 0xBFDA709D],
+}
+
+
+def boundary(op):
+    out = []
+    if op == "sfu.exp2":
+        for v in (-151.0, -150.5, -150.0, -149.5, -128.0, -127.0, -126.0,
+                  -125.5, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 126.0,
+                  127.0, 127.5, 128.0, 129.0, 200.0):
+            out += neighbors(bits(v))
+    elif op == "sfu.log2":
+        out += neighbors(0x3F800000, 4)  # around 1.0
+        for k in list(range(-30, 31)) + [-126, -100, 100, 127]:
+            out += neighbors(bits(2.0 ** k), 1)  # powers of two
+        for b in (0x00000001, 0x00000002, 0x00000100, 0x00400000,
+                  0x007FFFFF, 0x00800000):  # denormal band
+            out += neighbors(b, 1)
+        out += neighbors((127 << 23) | 0x3504F4, 3)  # sqrt(2) split point
+        out += neighbors((126 << 23) | 0x3504F4, 3)
+    elif op in ("sfu.sin", "sfu.cos"):
+        for b in (0x40490FDB, 0xC0490FDB,  # +-pi (f32)
+                  0x3FC90FDB, 0xBFC90FDB,  # +-pi/2 (f32)
+                  0x3F800000, 0xBF800000):
+            out += neighbors(b, 2)
+    else:  # rcp / rsqrt / sqrt.approx
+        for b in (0x7E800000, 0x00800000, 0x7F7FFFFF, 0x00000001,
+                  0x007FFFFF, 0x3F800000):
+            out += neighbors(b, 2)
+        if op != "sfu.rcp":
+            out = [x for x in out if not (x & 0x80000000)]
+    return out
+
+
+def random_cases(op, rng):
+    out = []
+    if op == "sfu.rcp":
+        for _ in range(4096):
+            sign = rng.getrandbits(1) << 31
+            exp = rng.randrange(0, 255)
+            man = rng.getrandbits(23)
+            out.append(sign | (exp << 23) | man)
+    elif op in ("sfu.rsqrt", "sfu.sqrt.approx", "sfu.log2"):
+        for _ in range(4096):
+            exp = rng.randrange(0, 255)
+            man = rng.getrandbits(23)
+            out.append((exp << 23) | man)
+    elif op == "sfu.exp2":
+        for _ in range(3072):
+            out.append(bits(rng.uniform(-150.0, 128.0)))
+        for _ in range(1024):
+            out.append(bits(rng.uniform(-160.0, 145.0)))
+    elif op in ("sfu.sin", "sfu.cos"):
+        import math
+        for _ in range(4096):
+            out.append(bits(rng.uniform(-math.pi, math.pi)))
+        for _ in range(256):  # out-of-domain sample, reported separately
+            v = rng.uniform(-20.0, 20.0)
+            while -math.pi <= v <= math.pi:
+                v = rng.uniform(-20.0, 20.0)
+            out.append(bits(v))
+    return out
+
+
+def main():
+    rng = random.Random(SEED)
+    all_inputs = []
+    table = []
+    for op in OPS:
+        cases = []
+        seen = set()
+        for src in (SPECIALS, WORST.get(op, []), boundary(op),
+                    random_cases(op, rng)):
+            for b in src:
+                if b not in seen:
+                    seen.add(b)
+                    cases.append(b)
+        # sin/cos specials include negatives etc. -- all kept; the
+        # rsqrt/sqrt/log2 specials keep negatives too (NaN results are
+        # part of the contract and must be differentially checked).
+        table.append((op, len(all_inputs), len(cases)))
+        all_inputs += cases
+    lines = []
+    lines.append("// sfu_cases.h -- GENERATED by sfu_gen.py (seed %d). Do not edit." % SEED)
+    lines.append("#pragma once")
+    lines.append("#include <stdint.h>")
+    lines.append("#define SFU_NUM_OPS 7")
+    lines.append("#define SFU_TOTAL_CASES %d" % len(all_inputs))
+    lines.append("struct sfu_op_def { uint32_t word; uint32_t offset; uint32_t count; };")
+    lines.append("static const struct sfu_op_def sfu_ops[SFU_NUM_OPS] = {")
+    for op, off, cnt in table:
+        w = enc_sfu(op, 8, 8)  # rd = rs1 = f8
+        lines.append("  { 0x%08Xu, %du, %du },  // %s" % (w, off, cnt, op))
+    lines.append("};")
+    lines.append("static const uint32_t sfu_inputs[SFU_TOTAL_CASES] = {")
+    for i in range(0, len(all_inputs), 6):
+        chunk = ", ".join("0x%08Xu" % b for b in all_inputs[i:i + 6])
+        lines.append("  " + chunk + ",")
+    lines.append("};")
+    print("\n".join(lines))
+    for op, off, cnt in table:
+        print("// %s: %d cases" % (op, cnt), file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
