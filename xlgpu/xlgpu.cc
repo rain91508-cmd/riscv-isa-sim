@@ -8,6 +8,9 @@
 // source of truth, /Local/chenpeng/lgpu/isa/lgpu_isa.py:
 //   OP_CUSTOM0 = 0x0B, OP_CUSTOM1 = 0x2B
 //   setrecon: custom-0, funct7=0x00 (13-bit offset in bits [24:12], rd=0)
+//   setrecon.far: custom-0, funct7=0x04 (18-bit offset: imm[12:0] in
+//             bits [24:12], imm[17:13] in bits [11:7]); adopted into
+//             the ISA contract 2026-11-29 (spec D-ISA-14)
 //   kill:     custom-0, funct7=0x03, funct3=0  -> 0x0600000B
 //   endpgm:   custom-0, funct7=0x03, funct3=1  -> 0x0600100B
 //   rtwrite:  custom-1, funct7=0x02, funct3=0; rs1 = x-reg holding the
@@ -713,6 +716,11 @@ class xlgpu_t : public extension_t {
       // setrecon: funct7=0x00 + opcode custom-0; bits [24:12] are the
       // offset (funct3 position is offset bits), rd must be 0.
       {0x0000000B, 0xFE00007F, do_setrecon, do_setrecon, do_setrecon, do_setrecon, do_setrecon, do_setrecon, do_setrecon, do_setrecon},
+      // setrecon.far: funct7=0x04; the 18-bit offset spans bits
+      // [24:12] and [11:7], all inside the mask's don't-care field,
+      // so the same match/mask shape and the same no-op handler
+      // serve (single thread: the target is never used).
+      {0x0800000B, 0xFE00007F, do_setrecon, do_setrecon, do_setrecon, do_setrecon, do_setrecon, do_setrecon, do_setrecon, do_setrecon},
       // kill / endpgm: funct7=0x03, funct3 0/1, opcode custom-0.
       {0x0600000B, 0xFE00707F, do_kill, do_kill, do_kill, do_kill, do_kill, do_kill, do_kill, do_kill},
       {0x0600100B, 0xFE00707F, do_endpgm, do_endpgm, do_endpgm, do_endpgm, do_endpgm, do_endpgm, do_endpgm, do_endpgm},
@@ -738,6 +746,7 @@ class xlgpu_t : public extension_t {
   std::vector<disasm_insn_t*> get_disasms(const processor_t*) override {
     return {
       new disasm_insn_t("setrecon", 0x0000000B, 0xFE00007F, {}),
+      new disasm_insn_t("setrecon.far", 0x0800000B, 0xFE00007F, {}),
       new disasm_insn_t("kill", 0x0600000B, 0xFE00707F, {}),
       new disasm_insn_t("endpgm", 0x0600100B, 0xFE00707F, {}),
       new disasm_insn_t("rtwrite", 0x0400002B, 0xFE00707F, {}),

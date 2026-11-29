@@ -67,6 +67,7 @@ Instructions (all single-thread semantics):
 | Instruction | Encoding | Semantics here |
 |---|---|---|
 | setrecon | custom-0, funct7=0x00, offset in bits [24:12] | no-op (no divergence in one thread) |
+| setrecon.far | custom-0, funct7=0x04, 18-bit offset split bits [24:12]/[11:7] (D-ISA-14) | no-op (same handler; directed test: far_harness.elf) |
 | kill | custom-0, funct7=0x03, funct3=0 (`0x0600000B`) | sets a dead flag; later rtwrite/zwrite side effects are suppressed, data flow continues (deferred-kill shape) |
 | endpgm | custom-0, funct7=0x03, funct3=1 (`0x0600100B`) | returns control to the address in `ra` (see gap note) |
 | rtwrite | custom-1, funct7=0x02, funct3=0 | captures {rt index from the rs1 x-register, r/g/b/a f32 bit patterns from the 4 consecutive f-registers starting at the rd field} |

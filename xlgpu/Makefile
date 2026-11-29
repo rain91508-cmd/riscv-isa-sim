@@ -73,4 +73,10 @@ sfu_harness.elf: sfu_harness.c start.S link.ld sfu_cases.h
 
 sfu: sfu_harness.elf
 
-.PHONY: all directed clean tex cs sfu
+# --- setrecon.far directed test (D-ISA-14 reconciliation) ---------------
+far_harness.elf: far_harness.c start.S link.ld
+	$(CLANG) $(CFLAGS) far_harness.c start.S -o $@
+
+far: far_harness.elf
+
+.PHONY: all directed clean tex cs sfu far
