@@ -65,6 +65,7 @@ namespace {
 
 // Harness-shared capture state (single hart in this milestone).
 reg_t g_capture_addr = 0;
+reg_t g_interp_base = 0;  // M1: interp launch state (CSR 0x8F5)
 bool g_dead = false;
 
 class xlgpu_const_csr_t : public csr_t {
@@ -129,6 +130,57 @@ reg_t do_rtwrite(processor_t* p, insn_t insn, reg_t pc) {
     capture_store(p, 4, rt);
     for (int i = 0; i < 4; i++) capture_store(p, 8 + 4 * i, bits[i]);
   }
+  return pc + 4;
+}
+
+
+// ---------------------------------------------------------------------------
+// M1: interp (custom-1, funct7=0x01) — ported op-for-op from the Mesa
+// interpreter's interp evaluation (lp_lgpu_interp.c): attr[4:0] in
+// bits [19:15], attr[7:5] in bits [14:12], mode in bits [24:20],
+// destination f-register in rd. Launch state is published by the
+// harness through CSR 0x8F5 (g_interp_base): guest address of
+//   { u32 pix_x, pix_y; f32 a0[8], dadx[8], dady[8];
+//     f32 w_a0, w_dadx, w_dady; u32 channels, reserved }
+// Evaluation: v = fmaf(dadx, px, a0); v = fmaf(dady, py, v); unless
+// NOPERSPECTIVE, v *= 1/w with w from the same form and an exact
+// divide; FLAT takes a0. Mode bit 0x10, an out-of-range attr, or a
+// missing launch state raise illegal-instruction.
+struct interp_launch {
+  uint32_t pix_x, pix_y;
+  float a0[8], dadx[8], dady[8];
+  float w_a0, w_dadx, w_dady;
+  uint32_t channels, reserved;
+};
+
+reg_t do_interp(processor_t* p, insn_t insn, reg_t pc) {
+  if (!g_interp_base) throw trap_illegal_instruction(insn.bits());
+  interp_launch st;
+  uint32_t* raw = reinterpret_cast<uint32_t*>(&st);
+  for (size_t i = 0; i < sizeof(st) / 4; i++)
+    raw[i] = p->get_mmu()->load<uint32_t>(g_interp_base + 4 * i);
+  const uint32_t bits = insn.bits();
+  const unsigned attr = ((bits >> 15) & 0x1F) | (((bits >> 12) & 0x7) << 5);
+  const unsigned mode = (bits >> 20) & 0x1F;
+  if ((mode & 0x10) || attr >= st.channels)
+    throw trap_illegal_instruction(insn.bits());
+  float v;
+  if (mode & 0x02) {  // LGPU_INTERP_MODE_FLAT
+    v = st.a0[attr];
+  } else {
+    const float px = (float)st.pix_x;
+    const float py = (float)st.pix_y;
+    v = std::fmaf(st.dadx[attr], px, st.a0[attr]);
+    v = std::fmaf(st.dady[attr], py, v);
+    if (!(mode & 0x01)) {  // !LGPU_INTERP_MODE_NOPERSPECTIVE
+      float wv = std::fmaf(st.w_dadx, px, st.w_a0);
+      wv = std::fmaf(st.w_dady, py, wv);
+      v = v * (1.0f / wv);
+    }
+  }
+  uint32_t out;
+  std::memcpy(&out, &v, 4);
+  p->get_state()->FPR.write(insn.rd(), freg(f32(out)));
   return pc + 4;
 }
 
@@ -727,6 +779,9 @@ class xlgpu_t : public extension_t {
       // rtwrite / zwrite: funct7=0x02, funct3 0/1, opcode custom-1.
       {0x0400002B, 0xFE00707F, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite},
       {0x0400102B, 0xFE00707F, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite},
+      // interp (M1): funct7=0x01, opcode custom-1; attr/mode are in
+      // the mask's don't-care field and validated in do_interp.
+      {0x0200002B, 0xFE00007F, do_interp, do_interp, do_interp, do_interp, do_interp, do_interp, do_interp, do_interp},
       // tex group (S3): (funct7 & 0x1F) == 0x03 on custom-1; aux bits
       // [31:30] are masked out and validated in do_tex, as is funct3.
       {0x0600002B, 0x3E00007F, do_tex, do_tex, do_tex, do_tex, do_tex, do_tex, do_tex, do_tex},
@@ -751,6 +806,7 @@ class xlgpu_t : public extension_t {
       new disasm_insn_t("endpgm", 0x0600100B, 0xFE00707F, {}),
       new disasm_insn_t("rtwrite", 0x0400002B, 0xFE00707F, {}),
       new disasm_insn_t("zwrite", 0x0400102B, 0xFE00707F, {}),
+      new disasm_insn_t("interp", 0x0200002B, 0xFE00007F, {}),
       new disasm_insn_t("tex.sample", 0x0600002B, 0x3E00707F, {}),
       new disasm_insn_t("sfu.rcp", 0x4000000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.rsqrt", 0x4200000B, 0xFFF0707F, {}),
@@ -806,6 +862,8 @@ class xlgpu_t : public extension_t {
     csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8F2, &g_imgtab_bytes));
     csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8F3, &g_samptab_base));
     csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8F4, &g_samptab_bytes));
+    // Harness-only interp launch state (M1, not an ISA CSR).
+    csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8F5, &g_interp_base));
     return csrs;
   }
 
