@@ -23,6 +23,14 @@
 #include <map>
 #include <filesystem>
 #include "../VERSION"
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+// LGPU block-validation platform options (M0).
+static const char* lgpu_gpu_space_path = nullptr;
+static const char* lgpu_regfile_path = nullptr;
+static bool lgpu_boot_hold = false;
 
 static void help(int exit_code = 1)
 {
@@ -389,6 +397,9 @@ int main(int argc, char** argv)
 #endif
   parser.option('p', 0, 1, [&](const char* s){nprocs = atoul_nonzero_safe(s);});
   parser.option('m', 0, 1, [&](const char* s){cfg.mem_layout = parse_mem_layout(s); memory_option=true; });
+  parser.option(0, "lgpu-gpu-space", 1, [&](const char* s){lgpu_gpu_space_path = s;});
+  parser.option(0, "lgpu-regfile", 1, [&](const char* s){lgpu_regfile_path = s;});
+  parser.option(0, "lgpu-boot-hold", 0, [&](const char UNUSED *s){lgpu_boot_hold = true;});
   parser.option(0, "halted", 0, [&](const char UNUSED *s){halted = true;});
   parser.option(0, "rbb-port", 1, [&](const char* s){use_rbb = true; rbb_port = atoul_safe(s);});
   parser.option(0, "pc", 1, [&](const char* s){cfg.start_pc.set_global(strtoull(s, 0, 0));});
@@ -507,8 +518,14 @@ int main(int argc, char** argv)
     }
   }
 
-  std::vector<std::pair<reg_t, abstract_mem_t*>> mems =
-      make_mems(cfg.mem_layout);
+  std::vector<std::pair<reg_t, abstract_mem_t*>> mems;
+  if (lgpu_gpu_space_path) {
+    // LGPU platform: DRAM is the mmap'ed GPU-space backing store.
+    mems.push_back(std::make_pair((reg_t)0x80000000,
+                                  (abstract_mem_t*)new shared_mem_t(lgpu_gpu_space_path)));
+  } else {
+    mems = make_mems(cfg.mem_layout);
+  }
 
   if (kernel && check_file_exists(kernel)) {
     const char *isa = cfg.isa;
@@ -606,6 +623,36 @@ int main(int argc, char** argv)
   s.set_debug(debug);
   s.configure_log(log, log_commits);
   s.set_histogram(histogram);
+
+  // LGPU platform: map the register page into the firmware's MMIO
+  // space, and (with --lgpu-boot-hold) hold the machine until the
+  // host releases it through the BOOT_GO register — the plan's
+  // boot path: the ELF is loaded by the normal HTIF path once the
+  // machine starts, and it starts on the register write only.
+  std::shared_ptr<shared_page_device_t> lgpu_reg_dev;
+  if (lgpu_regfile_path) {
+    lgpu_reg_dev = std::make_shared<shared_page_device_t>(
+        lgpu_regfile_path, LGPU_REGFILE_SIZE);
+    s.add_device(LGPU_REGFILE_BASE, lgpu_reg_dev);
+  }
+  if (lgpu_boot_hold) {
+    if (!lgpu_regfile_path) {
+      fprintf(stderr, "--lgpu-boot-hold requires --lgpu-regfile\n");
+      return 1;
+    }
+    int bfd = open(lgpu_regfile_path, O_RDWR);
+    volatile uint32_t* page = (volatile uint32_t*)mmap(
+        nullptr, LGPU_REGFILE_SIZE, PROT_READ | PROT_WRITE,
+        MAP_SHARED, bfd, 0);
+    if (page == (volatile uint32_t*)MAP_FAILED) {
+      fprintf(stderr, "lgpu boot hold: cannot mmap regfile\n");
+      return 1;
+    }
+    while (page[LGPU_REG_BOOT_GO / 4] != 1)
+      usleep(1000);
+    munmap((void*)page, LGPU_REGFILE_SIZE);
+    close(bfd);
+  }
 
   auto return_code = s.run();
 

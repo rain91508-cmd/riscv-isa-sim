@@ -1,6 +1,11 @@
 #include "devices.h"
 #include "mmu.h"
 #include <stdexcept>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 mmio_device_map_t& mmio_device_map()
 {
@@ -158,6 +163,84 @@ void mem_t::dump(std::ostream& o) {
       o.write(sparse_memory_map[ppn], PGSIZE);
     }
   }
+}
+
+shared_mem_t::shared_mem_t(const char* path)
+{
+  fd = open(path, O_RDWR);
+  if (fd < 0)
+    throw std::runtime_error(std::string("shared_mem_t: cannot open ") + path);
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size == 0 || st.st_size % PGSIZE != 0)
+    throw std::runtime_error(std::string("shared_mem_t: bad size for ") + path);
+  sz = st.st_size;
+  void* p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED)
+    throw std::runtime_error(std::string("shared_mem_t: mmap failed for ") + path);
+  base = (char*)p;
+}
+
+shared_mem_t::~shared_mem_t()
+{
+  munmap(base, sz);
+  close(fd);
+}
+
+bool shared_mem_t::load(reg_t addr, size_t len, uint8_t* bytes)
+{
+  if (addr + len < addr || addr + len > sz)
+    return false;
+  memcpy(bytes, base + addr, len);
+  return true;
+}
+
+bool shared_mem_t::store(reg_t addr, size_t len, const uint8_t* bytes)
+{
+  if (addr + len < addr || addr + len > sz)
+    return false;
+  memcpy(base + addr, bytes, len);
+  return true;
+}
+
+void shared_mem_t::dump(std::ostream& o)
+{
+  o.write(base, sz);
+}
+
+shared_page_device_t::shared_page_device_t(const char* path, reg_t size)
+  : sz(size)
+{
+  fd = open(path, O_RDWR);
+  if (fd < 0)
+    throw std::runtime_error(std::string("shared_page_device_t: cannot open ") + path);
+  void* p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED)
+    throw std::runtime_error(std::string("shared_page_device_t: mmap failed for ") + path);
+  base = (volatile char*)p;
+}
+
+shared_page_device_t::~shared_page_device_t()
+{
+  munmap((void*)base, sz);
+  close(fd);
+}
+
+bool shared_page_device_t::load(reg_t addr, size_t len, uint8_t* bytes)
+{
+  if (addr + len < addr || addr + len > sz)
+    return false;
+  for (size_t i = 0; i < len; i++)
+    bytes[i] = base[addr + i];
+  return true;
+}
+
+bool shared_page_device_t::store(reg_t addr, size_t len, const uint8_t* bytes)
+{
+  if (addr + len < addr || addr + len > sz)
+    return false;
+  for (size_t i = 0; i < len; i++)
+    base[addr + i] = bytes[i];
+  return true;
 }
 
 external_sim_device_t::external_sim_device_t(abstract_sim_if_t* sim) 

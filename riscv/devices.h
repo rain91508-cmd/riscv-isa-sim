@@ -72,6 +72,52 @@ class mem_t : public abstract_mem_t {
   reg_t sz;
 };
 
+// LGPU block-validation platform (M0): the register page of the
+// LGPU controller, mapped into the firmware's MMIO space. The
+// layout itself is pinned by the lgpu repo (blocks/common/
+// lgpu_block.h); these constants mirror the two values Spike needs.
+#define LGPU_REGFILE_BASE 0x10100000ull
+#define LGPU_REGFILE_SIZE 4096u
+#define LGPU_REG_BOOT_GO  0x008u
+
+// A memory whose contents are an mmap'ed file (MAP_SHARED): the
+// GPU-space backing store, visible to the host-side block
+// processes at the same time. Used as the firmware's DRAM.
+class shared_mem_t : public abstract_mem_t {
+ public:
+  shared_mem_t(const char* path);
+  shared_mem_t(const shared_mem_t& that) = delete;
+  ~shared_mem_t() override;
+
+  bool load(reg_t addr, size_t len, uint8_t* bytes) override;
+  bool store(reg_t addr, size_t len, const uint8_t* bytes) override;
+  char* contents(reg_t addr) override { return base + addr; }
+  reg_t size() override { return sz; }
+  void dump(std::ostream& o) override;
+
+ private:
+  int fd;
+  char* base;
+  reg_t sz;
+};
+
+// A fixed-size MMIO page backed by an mmap'ed file (MAP_SHARED):
+// the LGPU register file, shared with the host processes.
+class shared_page_device_t : public abstract_device_t {
+ public:
+  shared_page_device_t(const char* path, reg_t size);
+  ~shared_page_device_t() override;
+
+  bool load(reg_t addr, size_t len, uint8_t* bytes) override;
+  bool store(reg_t addr, size_t len, const uint8_t* bytes) override;
+  reg_t size() override { return sz; }
+
+ private:
+  int fd;
+  volatile char* base;
+  reg_t sz;
+};
+
 class abstract_sim_if_t {
 public:
   virtual ~abstract_sim_if_t() = default;
