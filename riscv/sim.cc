@@ -501,13 +501,18 @@ char* sim_t::addr_to_mem(reg_t paddr) {
   auto page_addr = paddr - page_offset;
 
   if (auto it = addr_to_mem_cache.find(page_addr); it != addr_to_mem_cache.end())
-    return it->second + page_offset;
+    return it->second ? it->second + page_offset : nullptr;
 
   auto desc = bus.find_device(page_addr, PGSIZE);
   if (auto mem = dynamic_cast<abstract_mem_t*>(desc.second)) {
     auto res = mem->contents(page_addr - desc.first);
     addr_to_mem_cache.insert({page_addr, res});
-    return res + page_offset;
+    // A memory may decline direct host access for a page
+    // (contents() == nullptr — the LGPU shared_mem_t does so
+    // for watch-carrying pages); the page is then treated as
+    // MMIO and every access takes the slow path through the
+    // device. Existing memories never return nullptr here.
+    return res ? res + page_offset : nullptr;
   }
 
   return nullptr;

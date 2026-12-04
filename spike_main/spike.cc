@@ -519,10 +519,12 @@ int main(int argc, char** argv)
   }
 
   std::vector<std::pair<reg_t, abstract_mem_t*>> mems;
+  shared_mem_t* lgpu_mem = nullptr;
   if (lgpu_gpu_space_path) {
     // LGPU platform: DRAM is the mmap'ed GPU-space backing store.
+    lgpu_mem = new shared_mem_t(lgpu_gpu_space_path);
     mems.push_back(std::make_pair((reg_t)0x80000000,
-                                  (abstract_mem_t*)new shared_mem_t(lgpu_gpu_space_path)));
+                                  (abstract_mem_t*)lgpu_mem));
   } else {
     mems = make_mems(cfg.mem_layout);
   }
@@ -634,6 +636,13 @@ int main(int argc, char** argv)
     lgpu_reg_dev = std::make_shared<shared_page_device_t>(
         lgpu_regfile_path, LGPU_REGFILE_SIZE);
     s.add_device(LGPU_REGFILE_BASE, lgpu_reg_dev);
+  }
+  if (lgpu_mem && lgpu_reg_dev) {
+    // LGPU watch hook (devices.h): cross-wire the two devices
+    // so firmware writes are reported to the fabric watch
+    // unit. Both devices exist only on the LGPU platform.
+    lgpu_mem->set_watch_regpage(lgpu_reg_dev->contents());
+    lgpu_reg_dev->set_watch_gpu(lgpu_mem->contents(0));
   }
   if (lgpu_boot_hold) {
     if (!lgpu_regfile_path) {

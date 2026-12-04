@@ -186,6 +186,34 @@ shared_mem_t::~shared_mem_t()
   close(fd);
 }
 
+char* shared_mem_t::contents(reg_t addr)
+{
+  // LGPU watch hook: a page carrying an enabled GPU-space
+  // watch entry declines the MMU's direct-host-pointer fast
+  // path — returning nullptr marks the page MMIO (see
+  // sim_t::addr_to_mem), so every firmware access to it
+  // traverses load()/store() here and the hook in store()
+  // sees the writes. All other pages keep the fast path.
+  // The watched set is fixed by the firmware's boot
+  // assignment (spec §2.3) and the ring pages are first
+  // touched only after it is programmed, so a page's cached
+  // TLB disposition cannot go stale in this design.
+  if (watch_reg) {
+    volatile uint32_t* reg32 = (volatile uint32_t*)watch_reg;
+    if (reg32[LGPU_REG_WATCH_COMMIT / 4] != 0) {
+      const lgpu_watch_entry* tab =
+          (const lgpu_watch_entry*)(base + LGPU_WATCHTAB_OFF);
+      for (uint32_t i = 0; i < LGPU_WATCH_TABLE_SIZE; i++) {
+        const lgpu_watch_entry& e = tab[i];
+        if (e.enable && e.space == LGPU_WATCH_SPACE_GPU &&
+            e.base / PGSIZE == addr / PGSIZE)
+          return nullptr;
+      }
+    }
+  }
+  return base + addr;
+}
+
 bool shared_mem_t::load(reg_t addr, size_t len, uint8_t* bytes)
 {
   if (addr + len < addr || addr + len > sz)
@@ -194,11 +222,56 @@ bool shared_mem_t::load(reg_t addr, size_t len, uint8_t* bytes)
   return true;
 }
 
+// The LGPU watch evaluation, shared by the two hooked store
+// paths (see devices.h). gpu_base is the GPU window (the
+// watch table lives in it), reg_base the register page (the
+// commit register gates the hook; the notify state lives in
+// it). The writer is the firmware (LGPU_BLK_EXEC), so an
+// entry it owned would be self-masked — it owns none (§2.7).
+// Evaluation is address-only, any overlap trips, per store —
+// the same trigger semantics as the block-side bus snoop.
+static void lgpu_watch_evaluate(const char* gpu_base,
+                                volatile char* reg_base,
+                                uint32_t space, uint64_t off,
+                                uint64_t len)
+{
+  if (!gpu_base || !reg_base || !len)
+    return;
+  volatile uint32_t* reg32 = (volatile uint32_t*)reg_base;
+  if (reg32[LGPU_REG_WATCH_COMMIT / 4] == 0)
+    return;  // no active table generation
+  const lgpu_watch_entry* tab =
+      (const lgpu_watch_entry*)(gpu_base + LGPU_WATCHTAB_OFF);
+  for (uint32_t i = 0; i < LGPU_WATCH_TABLE_SIZE; i++) {
+    const lgpu_watch_entry& e = tab[i];
+    if (!e.enable || !e.size)
+      continue;
+    if (e.space != space)
+      continue;
+    if (e.owner == LGPU_BLK_EXEC_ID)
+      continue;  // writer self-mask
+    if (e.owner >= LGPU_BLK_COUNT_ID || e.slot >= 32)
+      continue;
+    if (off >= e.base + e.size || e.base >= off + len)
+      continue;
+    volatile uint32_t* pend =
+        &reg32[(LGPU_REG_WATCH_STAT + 8 * e.owner) / 4];
+    volatile uint32_t* wake =
+        &reg32[(LGPU_REG_WATCH_STAT + 8 * e.owner + 4) / 4];
+    *pend = *pend | (1u << e.slot);
+    *wake = *wake + 1;
+  }
+}
+
 bool shared_mem_t::store(reg_t addr, size_t len, const uint8_t* bytes)
 {
   if (addr + len < addr || addr + len > sz)
     return false;
   memcpy(base + addr, bytes, len);
+  // LGPU watch hook: a firmware store into the GPU window is
+  // a firmware communication write — report it (§2.1).
+  lgpu_watch_evaluate(base, watch_reg, LGPU_WATCH_SPACE_GPU,
+                      addr, len);
   return true;
 }
 
@@ -240,6 +313,11 @@ bool shared_page_device_t::store(reg_t addr, size_t len, const uint8_t* bytes)
     return false;
   for (size_t i = 0; i < len; i++)
     base[addr + i] = bytes[i];
+  // LGPU watch hook: a firmware write to the register page
+  // (its doorbell writes) is reported like a data write
+  // (§2.1/§2.4).
+  lgpu_watch_evaluate(watch_gpu, base, LGPU_WATCH_SPACE_REG,
+                      addr, len);
   return true;
 }
 

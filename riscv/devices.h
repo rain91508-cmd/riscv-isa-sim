@@ -80,6 +80,38 @@ class mem_t : public abstract_mem_t {
 #define LGPU_REGFILE_SIZE 4096u
 #define LGPU_REG_BOOT_GO  0x008u
 
+// LGPU fabric watch unit — the Spike snoop hook (lgpu repo,
+// docs/LGPU_Fabric_Communication_Spec.md §2.1/§2.2). The
+// firmware's writes do not traverse the model's bus API, so
+// the platform reports them to the watch unit: every store
+// through the GPU-space window (shared_mem_t) and every write
+// to the register page (shared_page_device_t) is evaluated
+// against the watch table (which lives in the GPU window),
+// and a trip sets the owner block's pending bit and bumps
+// its wake counter in the register page — exactly what a
+// fabric-tripped bus write does on the block side. The
+// constants and the entry format below MIRROR the pinned
+// originals in the lgpu repo (blocks/common/lgpu_watch.h and
+// lgpu_block.h); keep them in step with those headers.
+#define LGPU_WATCHTAB_OFF     0x3FF2000ull  // lgpu: LGPU_GPU_OFF_WATCHTAB
+#define LGPU_WATCH_TABLE_SIZE 32u           // lgpu: LGPU_WATCH_TABLE_SIZE
+#define LGPU_REG_WATCH_COMMIT 0x110u        // lgpu: LGPU_REG_WATCH_COMMIT
+#define LGPU_REG_WATCH_STAT   0x120u        // lgpu: LGPU_REG_WATCH_STAT
+#define LGPU_WATCH_SPACE_GPU  1u            // lgpu: LGPU_BUS_GPU
+#define LGPU_WATCH_SPACE_REG  2u            // lgpu: LGPU_BUS_REG
+#define LGPU_BLK_EXEC_ID      0u            // lgpu: LGPU_BLK_EXEC (writer)
+#define LGPU_BLK_COUNT_ID     16u           // lgpu: LGPU_BLK_COUNT
+
+struct lgpu_watch_entry {
+  uint32_t owner;    // enum lgpu_block_id (lgpu repo)
+  uint32_t slot;     // owner's local slot number, from 0
+  uint32_t space;    // bus space id
+  uint32_t enable;   // 0 = inert
+  uint64_t base;     // first watched byte (offset in `space`)
+  uint64_t size;     // watched length in bytes
+};  // 32 bytes; mirrors lgpu's struct lgpu_watch_entry
+static_assert(sizeof(lgpu_watch_entry) == 32, "lgpu watch entry size");
+
 // A memory whose contents are an mmap'ed file (MAP_SHARED): the
 // GPU-space backing store, visible to the host-side block
 // processes at the same time. Used as the firmware's DRAM.
@@ -91,14 +123,19 @@ class shared_mem_t : public abstract_mem_t {
 
   bool load(reg_t addr, size_t len, uint8_t* bytes) override;
   bool store(reg_t addr, size_t len, const uint8_t* bytes) override;
-  char* contents(reg_t addr) override { return base + addr; }
+  char* contents(reg_t addr) override;
   reg_t size() override { return sz; }
   void dump(std::ostream& o) override;
+
+  // Watch hook sink: the register page's backing, wired from
+  // spike.cc once both devices exist. Null = hook off.
+  void set_watch_regpage(volatile char* p) { watch_reg = p; }
 
  private:
   int fd;
   char* base;
   reg_t sz;
+  volatile char* watch_reg = nullptr;
 };
 
 // A fixed-size MMIO page backed by an mmap'ed file (MAP_SHARED):
@@ -112,10 +149,16 @@ class shared_page_device_t : public abstract_device_t {
   bool store(reg_t addr, size_t len, const uint8_t* bytes) override;
   reg_t size() override { return sz; }
 
+  volatile char* contents() { return base; }
+  // Watch hook source: the GPU window's backing (the watch
+  // table lives in it), wired from spike.cc. Null = hook off.
+  void set_watch_gpu(const char* p) { watch_gpu = p; }
+
  private:
   int fd;
   volatile char* base;
   reg_t sz;
+  const char* watch_gpu = nullptr;
 };
 
 class abstract_sim_if_t {
