@@ -29,7 +29,8 @@
 //         wgsize 0x8C7-0x8C9, gridsize 0x8CA-0x8CC, warpid 0x8CD,
 //         coreid 0x8CE, sliceid 0x8CF, pix.x 0x8D0, pix.y 0x8D1,
 //         primid 0x8D2, sampleid 0x8D3, facing 0x8D4, helper 0x8D5,
-//         vertexid 0x8D6, instanceid 0x8D7, warpwidth 0x8E0,
+//         vertexid 0x8D6, instanceid 0x8D7, baseinstance 0x8D8,
+//         viewindex 0x8D9, warpwidth 0x8E0,
 //         stage 0x8E1, slmsize 0x8E2.
 //
 // Semantics (documented gaps vs the warp ISA in README.md):
@@ -874,6 +875,8 @@ class xlgpu_t : public extension_t {
     add(0x8D5, 0);  // lgpu.helper
     add(0x8D6, 0);  // lgpu.vertexid
     add(0x8D7, 0);  // lgpu.instanceid
+    add(0x8D8, 0);  // lgpu.baseinstance
+    add(0x8D9, 0);  // lgpu.viewindex
     add(0x8E0, 32); // lgpu.warpwidth
     add(0x8E1, 2);  // lgpu.stage (CS: harness is stage-neutral)
     add(0x8E2, 0);  // lgpu.slmsize
