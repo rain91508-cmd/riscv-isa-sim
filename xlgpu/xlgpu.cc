@@ -372,6 +372,16 @@ void tex_sample_level(processor_t* p, insn_t insn, reg_t handle,
   }
 }
 
+// iatom group (pinned 2026-12-07): funct7 low-5 tag 0x04 on
+// custom-1, beside tex. This model does not execute image atomics
+// (its tex scope is sample/sample.lod; even tex.load/store trap)
+// — the handler exists so the group decodes to a deliberate
+// illegal instruction, never to another group's handler.
+reg_t do_iatom(processor_t* p, insn_t insn, reg_t pc) {
+  (void)p; (void)pc;
+  tex_illegal(insn);
+}
+
 reg_t do_tex(processor_t* p, insn_t insn, reg_t pc) {
   uint32_t funct3 = insn.funct3();
   uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
@@ -785,6 +795,10 @@ class xlgpu_t : public extension_t {
       // tex group (S3): (funct7 & 0x1F) == 0x03 on custom-1; aux bits
       // [31:30] are masked out and validated in do_tex, as is funct3.
       {0x0600002B, 0x3E00007F, do_tex, do_tex, do_tex, do_tex, do_tex, do_tex, do_tex, do_tex},
+      // iatom group (2026-12-07): (funct7 & 0x1F) == 0x04 on
+      // custom-1; reserved in this model — do_iatom traps, as the
+      // unimplemented tex funct3s do.
+      {0x0800002B, 0x3E00007F, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom},
       // SFU group (S5): custom-0 funct7 0x20-0x26, funct3=0, rs2=0
       // (mask covers funct7, rs2, funct3, opcode); do_sfu re-checks.
       {0x4000000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
@@ -808,6 +822,14 @@ class xlgpu_t : public extension_t {
       new disasm_insn_t("zwrite", 0x0400102B, 0xFE00707F, {}),
       new disasm_insn_t("interp", 0x0200002B, 0xFE00007F, {}),
       new disasm_insn_t("tex.sample", 0x0600002B, 0x3E00707F, {}),
+      new disasm_insn_t("iatom.add", 0x0800002B, 0x3E00707F, {}),
+      new disasm_insn_t("iatom.sub", 0x0800102B, 0x3E00707F, {}),
+      new disasm_insn_t("iatom.min", 0x0800202B, 0x3E00707F, {}),
+      new disasm_insn_t("iatom.max", 0x0800302B, 0x3E00707F, {}),
+      new disasm_insn_t("iatom.and", 0x0800402B, 0x3E00707F, {}),
+      new disasm_insn_t("iatom.or", 0x0800502B, 0x3E00707F, {}),
+      new disasm_insn_t("iatom.xor", 0x0800602B, 0x3E00707F, {}),
+      new disasm_insn_t("iatom.xchg", 0x0800702B, 0x3E00707F, {}),
       new disasm_insn_t("sfu.rcp", 0x4000000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.rsqrt", 0x4200000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.sqrt.approx", 0x4400000B, 0xFFF0707F, {}),
