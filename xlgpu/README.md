@@ -190,6 +190,21 @@ Tests: `make stex && ./run_stex.sh` builds `stex_directed_*.elf`
 (cases 1-2 execute and self-check the texel and the residency
 writeback; cases 3-5 must exit 238).
 
+The spr groups (transfer tag 0x06, push/pop tag 0x07) are the
+SPR redesign's bulk movers for the scratchpad register space,
+encoding-pinned 2026-12-08 ahead of Landing 2
+(`docs/LGPU_SPR_RV32_Design.md` in the lgpu repo; the bit
+layouts are pinned in its `isa/lgpu_isa.py`). This model has
+no SPR state: `xlgpu.cc` decodes and disassembles every form
+-- `spr.st` / `spr.ld` / `spr.st.sync` / `spr.ld.sync` (told
+apart by aux, the funct3 position being mask payload) and
+`spr.push` / `spr.pop` (funct3; aux = bank count) -- and
+every form traps as an illegal instruction, the iatom
+reservation pattern. Tests: `make spr && ./run_spr.sh` builds
+`spr_directed_*.elf` (six cases, one per form: each must exit
+238 in the plain run and disassemble to its pinned name in
+the `spike -d` trace).
+
 ## S4 SAXPY compute differential (`cs_harness.c`)
 
 The tid.x/y/z (0x8C1-0x8C3) and wgid.x/y/z (0x8C4-0x8C6) CSRs are

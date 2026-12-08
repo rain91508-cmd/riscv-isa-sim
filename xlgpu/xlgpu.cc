@@ -20,6 +20,12 @@
 //   stex.sample / stex.sample.lod: custom-1 stex group (tag 0x05),
 //             same executed scope as tex, plus the residency
 //             writeback at f[base+4] (see the S3 block below).
+//   spr.st / spr.ld (+ .sync forms): custom-1 spr transfer group
+//             (tag 0x06); spr.push / spr.pop: custom-1 spr push/pop
+//             group (tag 0x07) -- the SPR redesign's encodings,
+//             pinned 2026-12-08 ahead of Landing 2 and RESERVED in
+//             this model: both groups decode/disassemble and trap
+//             (do_sprx / do_sprpp below), like iatom.
 //   SFU (S5): custom-0, funct7 0x20-0x26 (rcp/rsqrt/sqrt.approx/
 //             sin/cos/exp2/log2), funct3=0, rs2=0, rd/rs1 f-regs;
 //             algorithms per docs/SFU_Algorithms.md (see the S5
@@ -398,6 +404,27 @@ void tex_sample_level(processor_t* p, insn_t insn, reg_t handle,
 // — the handler exists so the group decodes to a deliberate
 // illegal instruction, never to another group's handler.
 reg_t do_iatom(processor_t* p, insn_t insn, reg_t pc) {
+  (void)p; (void)pc;
+  tex_illegal(insn);
+}
+
+// spr transfer group (pinned 2026-12-08): funct7 low-5 tag 0x06
+// on custom-1, beside stex -- the GPR<->SPR bulk transfers of the
+// SPR redesign (docs/LGPU_SPR_RV32_Design.md section 1.2). The
+// encoding was pinned ahead of Landing 2; this model has no SPR
+// state, so every form is reserved here -- the handler exists so
+// the group decodes to a deliberate illegal instruction, never
+// to another group's handler.
+reg_t do_sprx(processor_t* p, insn_t insn, reg_t pc) {
+  (void)p; (void)pc;
+  tex_illegal(insn);
+}
+
+// spr push/pop group (pinned 2026-12-08): funct7 low-5 tag 0x07
+// on custom-1 -- bulk save/restore of SPR banks to and from the
+// per-lane stack. Reserved in this model for the same reason as
+// the transfer group above.
+reg_t do_sprpp(processor_t* p, insn_t insn, reg_t pc) {
   (void)p; (void)pc;
   tex_illegal(insn);
 }
@@ -872,6 +899,13 @@ class xlgpu_t : public extension_t {
       // traps the remaining forms per-form, as their tex
       // counterparts do.
       {0x0A00002B, 0x3E00007F, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex},
+      // spr transfer group (2026-12-08): (funct7 & 0x1F) == 0x06
+      // on custom-1; encoding pinned ahead of Landing 2, reserved
+      // in this model -- do_sprx traps for every form.
+      {0x0C00002B, 0x3E00007F, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx},
+      // spr push/pop group (2026-12-08): (funct7 & 0x1F) == 0x07
+      // on custom-1; reserved likewise -- do_sprpp traps.
+      {0x0E00002B, 0x3E00007F, do_sprpp, do_sprpp, do_sprpp, do_sprpp, do_sprpp, do_sprpp, do_sprpp, do_sprpp},
       // SFU group (S5): custom-0 funct7 0x20-0x26, funct3=0, rs2=0
       // (mask covers funct7, rs2, funct3, opcode); do_sfu re-checks.
       {0x4000000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
@@ -909,6 +943,17 @@ class xlgpu_t : public extension_t {
       new disasm_insn_t("stex.gather", 0x0A00302B, 0x3E00707F, {}),
       new disasm_insn_t("stex.fetch", 0x0A00402B, 0x3E00707F, {}),
       new disasm_insn_t("stex.load", 0x0A00502B, 0x3E00707F, {}),
+      // spr groups (2026-12-08): the transfer forms are told apart
+      // by aux (funct7 bits [6:5]), so their masks cover the whole
+      // funct7 and leave funct3 (mask[7:5] payload) don't-care;
+      // push/pop follow the iatom family pattern (funct3 names the
+      // op, aux = bank count is don't-care in the name).
+      new disasm_insn_t("spr.st", 0x0C00002B, 0xFE00007F, {}),
+      new disasm_insn_t("spr.ld", 0x4C00002B, 0xFE00007F, {}),
+      new disasm_insn_t("spr.st.sync", 0x8C00002B, 0xFE00007F, {}),
+      new disasm_insn_t("spr.ld.sync", 0xCC00002B, 0xFE00007F, {}),
+      new disasm_insn_t("spr.push", 0x0E00002B, 0x3E00707F, {}),
+      new disasm_insn_t("spr.pop", 0x0E00102B, 0x3E00707F, {}),
       new disasm_insn_t("sfu.rcp", 0x4000000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.rsqrt", 0x4200000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.sqrt.approx", 0x4400000B, 0xFFF0707F, {}),

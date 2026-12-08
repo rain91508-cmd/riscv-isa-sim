@@ -37,7 +37,7 @@ directed_%.elf: directed.c start.S link.ld
 	$(CLANG) $(CFLAGS) -DGROUP=$* directed.c start.S -o $@
 
 clean:
-	rm -f liblgpu.so harness.elf directed_*.elf fs_words.h vs_words.h tex_harness.elf tex_illegal_*.elf tex_cases.h cs_harness.elf cs_cases.h sfu_harness.elf sfu_cases.h stex_directed_*.elf
+	rm -f liblgpu.so harness.elf directed_*.elf fs_words.h vs_words.h tex_harness.elf tex_illegal_*.elf tex_cases.h cs_harness.elf cs_cases.h sfu_harness.elf sfu_cases.h stex_directed_*.elf spr_directed_*.elf
 
 # --- S3 tex targets -------------------------------------------------------
 TEX_CFLAGS := $(CFLAGS) -I stub_include -I/Local/chenpeng/lgpu/tests/workloads
@@ -85,4 +85,10 @@ stex_directed_%.elf: stex_directed.c start.S link.ld
 
 stex: stex_directed_1.elf stex_directed_2.elf stex_directed_3.elf stex_directed_4.elf stex_directed_5.elf
 
-.PHONY: all directed clean tex cs sfu far stex
+# --- spr directed tests (2026-12-08 encoding pinning) -------------------
+spr_directed_%.elf: spr_directed.c start.S link.ld
+	$(CLANG) $(CFLAGS) -DCASE=$* spr_directed.c start.S -o $@
+
+spr: spr_directed_1.elf spr_directed_2.elf spr_directed_3.elf spr_directed_4.elf spr_directed_5.elf spr_directed_6.elf
+
+.PHONY: all directed clean tex cs sfu far stex spr
