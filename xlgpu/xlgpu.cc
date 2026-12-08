@@ -383,6 +383,19 @@ reg_t do_iatom(processor_t* p, insn_t insn, reg_t pc) {
   tex_illegal(insn);
 }
 
+// stex group (pinned 2026-12-07): funct7 low-5 tag 0x05 on
+// custom-1, beside tex and iatom -- the sparse tex/image forms,
+// mirroring tex's funct3 space; every form additionally writes
+// the per-lane residency code to f[base+4]. This model has no
+// residency source (its descriptor model carries no residency
+// bitmap), so -- like iatom -- the handler exists so the group
+// decodes to a deliberate illegal instruction, never into
+// do_tex, where the residency write would silently vanish.
+reg_t do_stex(processor_t* p, insn_t insn, reg_t pc) {
+  (void)p; (void)pc;
+  tex_illegal(insn);
+}
+
 reg_t do_tex(processor_t* p, insn_t insn, reg_t pc) {
   uint32_t funct3 = insn.funct3();
   uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
@@ -800,6 +813,10 @@ class xlgpu_t : public extension_t {
       // custom-1; reserved in this model — do_iatom traps, as the
       // unimplemented tex funct3s do.
       {0x0800002B, 0x3E00007F, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom},
+      // stex group (2026-12-07): (funct7 & 0x1F) == 0x05 on
+      // custom-1; reserved in this model -- do_stex traps, as
+      // the unimplemented tex funct3s do.
+      {0x0A00002B, 0x3E00007F, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex},
       // SFU group (S5): custom-0 funct7 0x20-0x26, funct3=0, rs2=0
       // (mask covers funct7, rs2, funct3, opcode); do_sfu re-checks.
       {0x4000000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
@@ -831,6 +848,12 @@ class xlgpu_t : public extension_t {
       new disasm_insn_t("iatom.or", 0x0800502B, 0x3E00707F, {}),
       new disasm_insn_t("iatom.xor", 0x0800602B, 0x3E00707F, {}),
       new disasm_insn_t("iatom.xchg", 0x0800702B, 0x3E00707F, {}),
+      new disasm_insn_t("stex.sample", 0x0A00002B, 0x3E00707F, {}),
+      new disasm_insn_t("stex.sample.lod", 0x0A00102B, 0x3E00707F, {}),
+      new disasm_insn_t("stex.sample.bias", 0x0A00202B, 0x3E00707F, {}),
+      new disasm_insn_t("stex.gather", 0x0A00302B, 0x3E00707F, {}),
+      new disasm_insn_t("stex.fetch", 0x0A00402B, 0x3E00707F, {}),
+      new disasm_insn_t("stex.load", 0x0A00502B, 0x3E00707F, {}),
       new disasm_insn_t("sfu.rcp", 0x4000000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.rsqrt", 0x4200000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.sqrt.approx", 0x4400000B, 0xFFF0707F, {}),
