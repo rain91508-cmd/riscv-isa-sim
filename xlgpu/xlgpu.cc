@@ -17,6 +17,9 @@
 //             RT index, rd-field = first of 4 consecutive f-regs (r,g,b,a)
 //   zwrite:   custom-1, funct7=0x02, funct3=1; rd-field = depth f-reg
 //   tex.sample / tex.sample.lod (S3): custom-1 tex group below.
+//   stex.sample / stex.sample.lod: custom-1 stex group (tag 0x05),
+//             same executed scope as tex, plus the residency
+//             writeback at f[base+4] (see the S3 block below).
 //   SFU (S5): custom-0, funct7 0x20-0x26 (rcp/rsqrt/sqrt.approx/
 //             sin/cos/exp2/log2), funct3=0, rs2=0, rd/rs1 f-regs;
 //             algorithms per docs/SFU_Algorithms.md (see the S5
@@ -235,6 +238,22 @@ reg_t do_zwrite(processor_t* p, insn_t insn, reg_t pc) {
 //                  min_filter.
 //   mip LINEAR -> lod clamped to levels-1; levels floor/ceil sampled
 //                  with min_filter and blended lerp(frac, c0, c1).
+//
+// stex group (tag 0x05, funct3 mirroring tex): per-form scope
+// mirrors tex exactly -- sample / sample.lod execute through the
+// same path; sample.bias / gather / fetch / load (and the reserved
+// funct3 6/7) trap, as their tex counterparts do. Every executed
+// stex form additionally writes the per-lane residency code to
+// f[base+4] after its inputs are consumed (for sample.lod the
+// write overwrites the lod input slot). This model's descriptor
+// model carries no residency bitmap, so no resource it can
+// describe is sparse: the residency written is the resident
+// constant 1 (nonzero = resident, per the pin; the all-resident
+// convention -- the native lvp path substitutes all-resident when
+// no residency value is produced, and the sim's wrapper writes
+// i32 1 for entries with no bitmap). Truthful residency for a
+// genuinely sparse resource would need a bitmap in the descriptor
+// model; that is a stated boundary, not modeled here.
 // ---------------------------------------------------------------------------
 
 // S4 CS launch identity: the values the tid.x/y/z (0x8C1-0x8C3) and
@@ -383,23 +402,21 @@ reg_t do_iatom(processor_t* p, insn_t insn, reg_t pc) {
   tex_illegal(insn);
 }
 
-// stex group (pinned 2026-12-07): funct7 low-5 tag 0x05 on
-// custom-1, beside tex and iatom -- the sparse tex/image forms,
-// mirroring tex's funct3 space; every form additionally writes
-// the per-lane residency code to f[base+4]. This model has no
-// residency source (its descriptor model carries no residency
-// bitmap), so -- like iatom -- the handler exists so the group
-// decodes to a deliberate illegal instruction, never into
-// do_tex, where the residency write would silently vanish.
-reg_t do_stex(processor_t* p, insn_t insn, reg_t pc) {
-  (void)p; (void)pc;
-  tex_illegal(insn);
-}
+// Residency code written by executed stex forms: nonzero =
+// resident (the pin); 1 is the all-resident constant this model
+// writes, having no residency bitmap in its descriptor model
+// (see the S3 block comment).
+constexpr uint32_t kResidentCode = 1u;
 
-reg_t do_tex(processor_t* p, insn_t insn, reg_t pc) {
+// Shared execution for tex.sample / tex.sample.lod and their
+// stex counterparts: identical sampling; the stex forms
+// (sparse=true) validate against the stex group tag and add
+// the residency writeback at f[base+4].
+reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
   uint32_t funct3 = insn.funct3();
   uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
-  if ((funct7 & 0x1F) != 0x03 || (funct7 >> 5) != 0) tex_illegal(insn);
+  if ((funct7 & 0x1F) != (sparse ? 0x05u : 0x03u) || (funct7 >> 5) != 0)
+    tex_illegal(insn);
   if (funct3 != 0 && funct3 != 1) tex_illegal(insn);  // S3 scope only
   unsigned base = insn.rd();
   if (base + 4 > 31) tex_illegal(insn);
@@ -492,13 +509,49 @@ reg_t do_tex(processor_t* p, insn_t insn, reg_t pc) {
     memcpy(&bits[c], &out[c], 4);
     p->get_state()->FPR.write(base + c, freg(f32(bits[c])));
   }
-  fprintf(stdout,
-          "XLgpu tex.%s img=%llu samp=%llu u=0x%08x v=0x%08x lod=0x%08x "
-          "r=0x%08x g=0x%08x b=0x%08x a=0x%08x\n",
-          funct3 == 0 ? "sample" : "sample.lod",
-          (unsigned long long)img_handle, (unsigned long long)samp_handle,
-          u_bits, v_bits, lod_bits_in, bits[0], bits[1], bits[2], bits[3]);
+  if (sparse) {
+    // Residency writeback (stex only): f[base+4], after the lod
+    // input in that slot has been consumed above. No residency
+    // bitmap exists in this descriptor model, so the resource
+    // is fully resident by construction: the resident constant
+    // (see the S3 block comment).
+    p->get_state()->FPR.write(base + 4, freg(f32(kResidentCode)));
+    fprintf(stdout,
+            "XLgpu stex.%s img=%llu samp=%llu u=0x%08x v=0x%08x lod=0x%08x "
+            "r=0x%08x g=0x%08x b=0x%08x a=0x%08x res=0x%08x\n",
+            funct3 == 0 ? "sample" : "sample.lod",
+            (unsigned long long)img_handle, (unsigned long long)samp_handle,
+            u_bits, v_bits, lod_bits_in, bits[0], bits[1], bits[2], bits[3],
+            kResidentCode);
+  } else {
+    fprintf(stdout,
+            "XLgpu tex.%s img=%llu samp=%llu u=0x%08x v=0x%08x lod=0x%08x "
+            "r=0x%08x g=0x%08x b=0x%08x a=0x%08x\n",
+            funct3 == 0 ? "sample" : "sample.lod",
+            (unsigned long long)img_handle, (unsigned long long)samp_handle,
+            u_bits, v_bits, lod_bits_in, bits[0], bits[1], bits[2], bits[3]);
+  }
   return pc + 4;
+}
+
+reg_t do_tex(processor_t* p, insn_t insn, reg_t pc) {
+  return tex_sample_exec(p, insn, pc, false);
+}
+
+// stex group (pinned 2026-12-07): funct7 low-5 tag 0x05 on
+// custom-1, beside tex and iatom -- the sparse tex/image forms,
+// mirroring tex's funct3 space; every executed form additionally
+// writes the per-lane residency code to f[base+4]. Un-reserved
+// by the user's ruling of 2026-12-07: per-form scope mirrors
+// tex exactly -- sample / sample.lod execute (through
+// tex_sample_exec, with the residency writeback); sample.bias /
+// gather / fetch / load and the reserved funct3 6/7 trap here,
+// per-form, exactly as their tex counterparts trap in the scope
+// check above.
+reg_t do_stex(processor_t* p, insn_t insn, reg_t pc) {
+  uint32_t funct3 = insn.funct3();
+  if (funct3 != 0 && funct3 != 1) tex_illegal(insn);
+  return tex_sample_exec(p, insn, pc, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -814,8 +867,10 @@ class xlgpu_t : public extension_t {
       // unimplemented tex funct3s do.
       {0x0800002B, 0x3E00007F, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom, do_iatom},
       // stex group (2026-12-07): (funct7 & 0x1F) == 0x05 on
-      // custom-1; reserved in this model -- do_stex traps, as
-      // the unimplemented tex funct3s do.
+      // custom-1; un-reserved the same day -- do_stex executes
+      // sample / sample.lod (mirroring do_tex's scope) and
+      // traps the remaining forms per-form, as their tex
+      // counterparts do.
       {0x0A00002B, 0x3E00007F, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex},
       // SFU group (S5): custom-0 funct7 0x20-0x26, funct3=0, rs2=0
       // (mask covers funct7, rs2, funct3, opcode); do_sfu re-checks.

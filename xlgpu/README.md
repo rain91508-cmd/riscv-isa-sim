@@ -178,6 +178,18 @@ This is the same texture generator, descriptor formats, and
 gallium-mirrored math the Mesa side uses, so the Spike oracle and the
 Mesa quad gate (a separate milestone task) are directly comparable.
 
+The stex group (tag 0x05, the sparse tex forms) mirrors tex's
+per-form scope in this model, per the 2026-12-07 un-reservation
+ruling: `stex.sample` / `stex.sample.lod` execute through the same
+path as their tex counterparts and additionally write the per-lane
+residency code to `f[base+4]`; `stex.sample.bias` / `stex.gather` /
+`stex.fetch` / `stex.load` trap, as their tex counterparts do. The
+descriptor model carries no residency bitmap, so the residency
+written is the resident constant 1 (the all-resident convention).
+Tests: `make stex && ./run_stex.sh` builds `stex_directed_*.elf`
+(cases 1-2 execute and self-check the texel and the residency
+writeback; cases 3-5 must exit 238).
+
 ## S4 SAXPY compute differential (`cs_harness.c`)
 
 The tid.x/y/z (0x8C1-0x8C3) and wgid.x/y/z (0x8C4-0x8C6) CSRs are
