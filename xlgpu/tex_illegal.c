@@ -59,15 +59,15 @@ int main(void) {
   uint32_t half = 0x3F000000u;  // 0.5f
   __asm__ volatile(
       "mv a0, %[ih]\n\tmv a1, %[sh]\n\t"
-      "fmv.w.x f8, %[h]\n\tfmv.w.x f9, %[h]\n\t"
-      "fmv.w.x f10, zero\n\tfmv.w.x f11, zero\n\tfmv.w.x f12, zero\n\t"
+      "mv s8, %[h]\n\tmv s9, %[h]\n\t"
+      "mv s10, zero\n\tmv s11, zero\n\tmv t3, zero\n\t"
 #if CASE == 2
-      ".word 0x06B5242Bu\n\t"  // enc_tex(funct3=2, base=8, rs1=a0, rs2=a1)
+      ".word 0x06B52C2Bu\n\t"  // enc_tex(funct3=2, base=24, rs1=a0, rs2=a1)
 #else
-      ".word 0x06B5042Bu\n\t"  // enc_tex(funct3=0, base=8, rs1=a0, rs2=a1)
+      ".word 0x06B50C2Bu\n\t"  // enc_tex(funct3=0, base=24, rs1=a0, rs2=a1)
 #endif
       :
       : [ih] "r"(ih), [sh] "r"(sh), [h] "r"(half)
-      : "a0", "a1", "f8", "f9", "f10", "f11", "f12", "memory");
+      : "a0", "a1", "s8", "s9", "s10", "s11", "t3", "memory");
   return 0;  // only reached if no trap fired
 }

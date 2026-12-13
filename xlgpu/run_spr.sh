@@ -12,7 +12,7 @@
 set -u
 cd "$(dirname "$0")"
 SPIKE="${1:-/Local/chenpeng/riscv-isa-sim/build/spike}"
-ISA=rv64imafd_zicsr_zba_zbb_zbs_zca_zfh_xlgpu
+ISA=rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin_xlgpu
 
 words=(0d12852b 4c11c42b 8c00002b ccff8e2b 4e08802b 4e0f102b)
 names=(spr.st spr.ld spr.st.sync spr.ld.sync spr.push spr.pop)

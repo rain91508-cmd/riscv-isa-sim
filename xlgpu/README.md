@@ -28,7 +28,10 @@ cd /Local/chenpeng/riscv-isa-sim/xlgpu && make && make directed
 `vs_words.h` from the S1 shader sources with the LGPU repo's
 `tools/lgpu_asm.py`, and builds `harness.elf` with the prebuilt clang
 from `/Local/chenpeng/lavapipe-demo/deps/llvm/bin`
-(`--target=riscv64 -march=rv64imafd_zicsr_zba_zbb_zbs_zca_zfh`).
+(`--target=riscv32 -march=rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin`,
+`-mabi=ilp32`; the base pivoted from RV64IMAFD at Landing 1,
+2026-12-12 — FP values live in the x registers, doubles in
+even-odd pairs, halves NaN-boxed in the low half).
 
 ## Run
 
@@ -40,7 +43,7 @@ Harness only:
 
 ```
 ../build/spike --extlib=./liblgpu.so \
-    --isa=rv64imafd_zicsr_zba_zbb_zbs_zca_zfh_xlgpu harness.elf
+    --isa=rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin_xlgpu harness.elf
 ```
 
 Two Spike mechanics worth knowing:
@@ -70,8 +73,8 @@ Instructions (all single-thread semantics):
 | setrecon.far | custom-0, funct7=0x04, 18-bit offset split bits [24:12]/[11:7] (D-ISA-14) | no-op (same handler; directed test: far_harness.elf) |
 | kill | custom-0, funct7=0x03, funct3=0 (`0x0600000B`) | sets a dead flag; later rtwrite/zwrite side effects are suppressed, data flow continues (deferred-kill shape) |
 | endpgm | custom-0, funct7=0x03, funct3=1 (`0x0600100B`) | returns control to the address in `ra` (see gap note) |
-| rtwrite | custom-1, funct7=0x02, funct3=0 | captures {rt index from the rs1 x-register, r/g/b/a f32 bit patterns from the 4 consecutive f-registers starting at the rd field} |
-| zwrite | custom-1, funct7=0x02, funct3=1 | captures the depth f32 bit pattern from the rd-field f-register |
+| rtwrite | custom-1, funct7=0x02, funct3=0 | captures {rt index from the rs1 x-register, r/g/b/a f32 bit patterns from the 4 consecutive x-registers starting at the rd field} |
+| zwrite | custom-1, funct7=0x02, funct3=1 | captures the depth f32 bit pattern from the rd-field x-register |
 
 CSRs: all §4 identity/graphics/config CSRs from `lgpu_isa.py`
 (0x8C0–0x8E2) are implemented as read-only constant CSRs returning
@@ -237,7 +240,7 @@ golden, guard case clean, zero collateral writes (exit 0).
 
 `xlgpu.cc` also decodes the custom-0 SFU group: funct7 0x20-0x26
 (`sfu.rcp` / `sfu.rsqrt` / `sfu.sqrt.approx` / `sfu.sin` / `sfu.cos` /
-`sfu.exp2` / `sfu.log2`), funct3=0, rs2=0, rd/rs1 are f-register
+`sfu.exp2` / `sfu.log2`), funct3=0, rs2=0, rd/rs1 are x-register
 numbers; any other funct7/funct3/rs2 combination on those encodings
 traps as illegal instruction. Semantics are the D-ISA-12 contract
 algorithms of `/Local/chenpeng/lgpu/docs/SFU_Algorithms.md` exactly

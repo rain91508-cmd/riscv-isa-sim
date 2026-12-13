@@ -13,7 +13,9 @@ import lgpu_isa
 from tex_oracle import fbits, expected
 from tex_cases_def import SAMPLERS, CASES
 
-GROUP_BASE = 8   # f8..f11 coords/result, f12 lod
+GROUP_BASE = 24  # x24..x27 coords/result, x28 lod (Landing 1:
+                 # the group lives in the x file; base 24 keeps
+                 # it clear of the a0/a1 handle registers)
 RS1, RS2 = 10, 11  # a0 = image handle, a1 = sampler handle
 
 def samp_bytes(s):

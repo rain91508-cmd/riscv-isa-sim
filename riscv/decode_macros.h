@@ -134,7 +134,7 @@
 #define WRITE_FRD_H(value) \
 do { \
   if (p->extension_enabled(EXT_ZFINX)) \
-    WRITE_REG(insn.rd(), sext_xlen((int16_t)((value).v))); \
+    WRITE_REG(insn.rd(), sext_xlen(xlen == 32 ? (reg_t)(0xFFFF0000u | (value).v) : (reg_t)(0xFFFFFFFFFFFF0000ULL | (value).v))); \
   else { \
     WRITE_FRD(value); \
   } \

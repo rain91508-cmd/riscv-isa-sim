@@ -95,7 +95,9 @@ int main(void) {
   __asm__ volatile("csrw 0x8f4, %0" ::"r"((uint64_t)sizeof(samp_tab)));
 
   // (c) Directed cases: image handle 0 in a0, sampler handle in a1,
-  // coords f8/f9, lod f12, group base f8.
+  // coords x24/x25, lod x28, group base x24 (the handles stay in
+  // a0/a1: the group no longer has a file of its own, so the base
+  // moves out of their way — the translator's base, in fact).
   int fails = 0;
   for (int i = 0; i < TEX_NUM_CASES; i++) {
     const struct tex_case* tc = &tex_cases[i];
@@ -105,27 +107,27 @@ int main(void) {
     if (tc->is_lod) {
       __asm__ volatile(
           "mv a0, %[ih]\n\tmv a1, %[sh]\n\t"
-          "fmv.w.x f8, %[ub]\n\tfmv.w.x f9, %[vb]\n\t"
-          "fmv.w.x f10, zero\n\tfmv.w.x f11, zero\n\tfmv.w.x f12, %[lb]\n\t"
+          "mv s8, %[ub]\n\tmv s9, %[vb]\n\t"
+          "mv s10, zero\n\tmv s11, zero\n\tmv t3, %[lb]\n\t"
           ".word %[w]\n\t"
-          "fmv.x.w %[r0], f8\n\tfmv.x.w %[r1], f9\n\t"
-          "fmv.x.w %[r2], f10\n\tfmv.x.w %[r3], f11\n\t"
+          "mv %[r0], s8\n\tmv %[r1], s9\n\t"
+          "mv %[r2], s10\n\tmv %[r3], s11\n\t"
           : [r0] "=r"(r0), [r1] "=r"(r1), [r2] "=r"(r2), [r3] "=r"(r3)
           : [ih] "r"(ih), [sh] "r"(sh), [ub] "r"(ub), [vb] "r"(vb),
             [lb] "r"(lb), [w] "i"(TEX_WORD_SAMPLE_LOD)
-          : "a0", "a1", "f8", "f9", "f10", "f11", "f12", "memory");
+          : "a0", "a1", "s8", "s9", "s10", "s11", "t3", "memory");
     } else {
       __asm__ volatile(
           "mv a0, %[ih]\n\tmv a1, %[sh]\n\t"
-          "fmv.w.x f8, %[ub]\n\tfmv.w.x f9, %[vb]\n\t"
-          "fmv.w.x f10, zero\n\tfmv.w.x f11, zero\n\tfmv.w.x f12, %[lb]\n\t"
+          "mv s8, %[ub]\n\tmv s9, %[vb]\n\t"
+          "mv s10, zero\n\tmv s11, zero\n\tmv t3, %[lb]\n\t"
           ".word %[w]\n\t"
-          "fmv.x.w %[r0], f8\n\tfmv.x.w %[r1], f9\n\t"
-          "fmv.x.w %[r2], f10\n\tfmv.x.w %[r3], f11\n\t"
+          "mv %[r0], s8\n\tmv %[r1], s9\n\t"
+          "mv %[r2], s10\n\tmv %[r3], s11\n\t"
           : [r0] "=r"(r0), [r1] "=r"(r1), [r2] "=r"(r2), [r3] "=r"(r3)
           : [ih] "r"(ih), [sh] "r"(sh), [ub] "r"(ub), [vb] "r"(vb),
             [lb] "r"(lb), [w] "i"(TEX_WORD_SAMPLE)
-          : "a0", "a1", "f8", "f9", "f10", "f11", "f12", "memory");
+          : "a0", "a1", "s8", "s9", "s10", "s11", "t3", "memory");
     }
     tex_results[i][0] = r0;
     tex_results[i][1] = r1;

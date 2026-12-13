@@ -4,8 +4,9 @@
 //
 // FS entry contract (lgpu_s1_fs.asm / ISA spec section 9):
 //   a0 = param block pointer; block = {r,g,b,a} f32 = {1.0, 0.0, 1.0, 1.0}.
-//   The shader csrr's pix.x/pix.y/laneid, flw's the four floats,
-//   rtwrite's RT index from t3 (=0), endpgm returns via ra (extlib).
+//   The shader csrr's pix.x/pix.y/laneid, loads the four floats
+//   into the x-register group at x10, rtwrite's RT index from t3
+//   (=0), endpgm returns via ra (extlib).
 // VS entry contract (lgpu_s1_vs.asm):
 //   a1 = input record, a2 = output slot, a3 = stride (32). Pure 32B copy.
 //
@@ -49,11 +50,12 @@ typedef void (*shader0_t)(const void*);
 typedef void (*shader3_t)(const void*, const void*, void*, uint64_t);
 
 // Mini word streams for zwrite / kill, encodings from lgpu_isa.py:
-//   zwrite f8 = 0x0400142B, kill = 0x0600000B, endpgm = 0x0600100B,
-//   rtwrite t3, f8 = 0x040E042B.
-static const uint32_t zwrite_prog[] __attribute__((section(".text"))) = {0x0400142Bu, 0x0600100Bu};
+//   zwrite x10 = 0x0400152B, kill = 0x0600000B, endpgm = 0x0600100B,
+//   rtwrite t3, x10 = 0x040E052B. (Group base 10 = a0..a3:
+//   caller-saved, so staging them in main harms nothing.)
+static const uint32_t zwrite_prog[] __attribute__((section(".text"))) = {0x0400152Bu, 0x0600100Bu};
 static const uint32_t kill_rtwrite_prog[] __attribute__((section(".text"))) = {
-    0x0600000Bu, 0x040E042Bu, 0x0600100Bu};
+    0x0600000Bu, 0x040E052Bu, 0x0600100Bu};
 
 int main(void) {
   int fails = 0;
@@ -70,7 +72,7 @@ int main(void) {
     fails |= 4;                                          // rgba bits
 
   // Identity CSRs must read lane-0 values (all zero here).
-  uint64_t pix_x, pix_y, laneid;
+  uint32_t pix_x, pix_y, laneid;
   __asm__ volatile("csrr %0, 0x8d0" : "=r"(pix_x));
   __asm__ volatile("csrr %0, 0x8d1" : "=r"(pix_y));
   __asm__ volatile("csrr %0, 0x8c0" : "=r"(laneid));
@@ -82,18 +84,18 @@ int main(void) {
   if (memcmp(vs_in, vs_out, 32) != 0) fails |= 8;
 
   // ---- zwrite capture -------------------------------------------------------
-  // f8 = 0.5f bits; run {zwrite f8; endpgm}.
-  __asm__ volatile("li t0, 0x3F000000\n\tfmv.w.x f8, t0" ::: "t0");
+  // a0 = 0.5f bits; run {zwrite x10; endpgm}.
+  __asm__ volatile("li t0, 0x3F000000\n\tmv a0, t0" ::: "t0", "a0");
   ((void (*)(void))zwrite_prog)();
   if (capture[6] != 1 || capture[7] != 0x3F000000u) fails |= 16;
 
   // ---- kill suppression -----------------------------------------------------
-  // f8..f11 still hold the zwrite-test value in f8; set all four, t3 = 0,
-  // then {kill; rtwrite t3, f8; endpgm}: rtwrite must be suppressed.
+  // Set the rtwrite group a0..a3 to 1.0f bits, t3 = 0, then
+  // {kill; rtwrite t3, x10; endpgm}: rtwrite must be suppressed.
   __asm__ volatile(
       "li t0, 0x3F800000\n\t"
-      "fmv.w.x f8, t0\n\tfmv.w.x f9, t0\n\tfmv.w.x f10, t0\n\tfmv.w.x f11, t0\n\t"
-      "li t3, 0" ::: "t0");
+      "mv a0, t0\n\tmv a1, t0\n\tmv a2, t0\n\tmv a3, t0\n\t"
+      "li t3, 0" ::: "t0", "a0", "a1", "a2", "a3");
   ((void (*)(void))kill_rtwrite_prog)();
   if (capture[8] != 1 || capture[0] != 1) fails |= 32;  // dead set, count unchanged
 

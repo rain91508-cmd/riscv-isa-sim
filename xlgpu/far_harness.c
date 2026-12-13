@@ -11,7 +11,7 @@
 // Words (encodings from lgpu/isa/lgpu_isa.py, cross-checked there):
 //   setrecon.far +80000 = 0x0988048B
 //   setrecon.far -80000 = 0x08780B0B
-//   rtwrite t3, f8      = 0x040E042B
+//   rtwrite t3, x8      = 0x040E042B
 //   endpgm              = 0x0600100B
 //
 // Exit code: 0 = pass; bit0 rtwrite count wrong, bit1 rgba wrong,
@@ -36,9 +36,9 @@ int main(void) {
   __asm__ volatile("csrw 0x8f0, %0" ::"r"((uint64_t)(uintptr_t)capture));
   __asm__ volatile(
       "li t0, 0x3F800000\n\t"
-      "fmv.w.x f8, t0\n\tfmv.w.x f9, t0\n\tfmv.w.x f10, t0\n\t"
-      "fmv.w.x f11, t0\n\t"
-      "li t3, 0" ::: "t0");
+      "mv s0, t0\n\tmv s1, t0\n\tmv a0, t0\n\t"
+      "mv a1, t0\n\t"
+      "li t3, 0" ::: "t0", "s0", "s1", "a0", "a1");
   ((void (*)(void))far_prog)();
   if (capture[0] != 1) fails |= 1;  // rtwrite count
   if (capture[2] != 0x3F800000u || capture[3] != 0x3F800000u ||

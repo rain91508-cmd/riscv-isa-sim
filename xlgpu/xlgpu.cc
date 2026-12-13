@@ -14,12 +14,12 @@
 //   kill:     custom-0, funct7=0x03, funct3=0  -> 0x0600000B
 //   endpgm:   custom-0, funct7=0x03, funct3=1  -> 0x0600100B
 //   rtwrite:  custom-1, funct7=0x02, funct3=0; rs1 = x-reg holding the
-//             RT index, rd-field = first of 4 consecutive f-regs (r,g,b,a)
-//   zwrite:   custom-1, funct7=0x02, funct3=1; rd-field = depth f-reg
+//             RT index, rd-field = first of 4 consecutive x-regs (r,g,b,a)
+//   zwrite:   custom-1, funct7=0x02, funct3=1; rd-field = depth x-reg
 //   tex.sample / tex.sample.lod (S3): custom-1 tex group below.
 //   stex.sample / stex.sample.lod: custom-1 stex group (tag 0x05),
 //             same executed scope as tex, plus the residency
-//             writeback at f[base+4] (see the S3 block below).
+//             writeback at x[base+4] (see the S3 block below).
 //   spr.st / spr.ld (+ .sync forms): custom-1 spr transfer group
 //             (tag 0x06); spr.push / spr.pop: custom-1 spr push/pop
 //             group (tag 0x07) -- the SPR redesign's encodings,
@@ -27,7 +27,7 @@
 //             this model: both groups decode/disassemble and trap
 //             (do_sprx / do_sprpp below), like iatom.
 //   SFU (S5): custom-0, funct7 0x20-0x26 (rcp/rsqrt/sqrt.approx/
-//             sin/cos/exp2/log2), funct3=0, rs2=0, rd/rs1 f-regs;
+//             sin/cos/exp2/log2), funct3=0, rs2=0, rd/rs1 x-regs;
 //             algorithms per docs/SFU_Algorithms.md (see the S5
 //             block below).
 //   CSRs: laneid 0x8C0, tid.x/y/z 0x8C1-0x8C3, wgid 0x8C4-0x8C6
@@ -132,7 +132,7 @@ reg_t do_rtwrite(processor_t* p, insn_t insn, reg_t pc) {
   unsigned fb = insn.rd();
   uint32_t bits[4];
   for (int i = 0; i < 4; i++)
-    bits[i] = f32(p->get_state()->FPR[fb + i]).v;
+    bits[i] = (uint32_t)p->get_state()->XPR[fb + i];
   fprintf(stdout, "XLgpu rtwrite rt=%u r=0x%08x g=0x%08x b=0x%08x a=0x%08x%s\n",
           rt, bits[0], bits[1], bits[2], bits[3], g_dead ? " (dead, suppressed)" : "");
   if (!g_dead) {
@@ -148,7 +148,7 @@ reg_t do_rtwrite(processor_t* p, insn_t insn, reg_t pc) {
 // M1: interp (custom-1, funct7=0x01) — ported op-for-op from the Mesa
 // interpreter's interp evaluation (lp_lgpu_interp.c): attr[4:0] in
 // bits [19:15], attr[7:5] in bits [14:12], mode in bits [24:20],
-// destination f-register in rd. Launch state is published by the
+// destination x-register in rd. Launch state is published by the
 // harness through CSR 0x8F5 (g_interp_base): guest address of
 //   { u32 pix_x, pix_y; f32 a0[8], dadx[8], dady[8];
 //     f32 w_a0, w_dadx, w_dady; u32 channels, reserved }
@@ -190,12 +190,12 @@ reg_t do_interp(processor_t* p, insn_t insn, reg_t pc) {
   }
   uint32_t out;
   std::memcpy(&out, &v, 4);
-  p->get_state()->FPR.write(insn.rd(), freg(f32(out)));
+  p->get_state()->XPR.write(insn.rd(), (reg_t)(int32_t)out);
   return pc + 4;
 }
 
 reg_t do_zwrite(processor_t* p, insn_t insn, reg_t pc) {
-  uint32_t bits = f32(p->get_state()->FPR[insn.rd()]).v;
+  uint32_t bits = (uint32_t)p->get_state()->XPR[insn.rd()];
   fprintf(stdout, "XLgpu zwrite depth=0x%08x%s\n", bits, g_dead ? " (dead, suppressed)" : "");
   if (!g_dead) {
     capture_store(p, 24, capture_load(p, 24) + 1);
@@ -236,7 +236,7 @@ reg_t do_zwrite(processor_t* p, insn_t insn, reg_t pc) {
 //   texel value = byte / 255.0f (float32 divide)
 // LOD: tex.sample uses lod = 0 exactly (single-thread harness
 // convention: no quad derivatives exist; no bias/clamp applied).
-// tex.sample.lod: lod = f[base+4] + lod_bias (f32), clamped to
+// tex.sample.lod: lod = x[base+4] + lod_bias (f32), clamped to
 // [min_lod_x16/16, max_lod_x16/16]. Level/filter selection:
 //   lod <= 0 -> level 0 with mag_filter.
 //   mip NONE -> level 0 (min_filter when lod > 0).
@@ -250,7 +250,7 @@ reg_t do_zwrite(processor_t* p, insn_t insn, reg_t pc) {
 // same path; sample.bias / gather / fetch / load (and the reserved
 // funct3 6/7) trap, as their tex counterparts do. Every executed
 // stex form additionally writes the per-lane residency code to
-// f[base+4] after its inputs are consumed (for sample.lod the
+// x[base+4] after its inputs are consumed (for sample.lod the
 // write overwrites the lod input slot). This model's descriptor
 // model carries no residency bitmap, so no resource it can
 // describe is sparse: the residency written is the resident
@@ -482,10 +482,10 @@ reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
   if (d0.levels == 0) tex_illegal(insn);
   int levels = d0.levels;
 
-  // Read the in-place f-register group BEFORE writing results.
-  uint32_t u_bits = f32(p->get_state()->FPR[base + 0]).v;
-  uint32_t v_bits = f32(p->get_state()->FPR[base + 1]).v;
-  uint32_t lod_bits_in = f32(p->get_state()->FPR[base + 4]).v;
+  // Read the in-place x-register group BEFORE writing results.
+  uint32_t u_bits = (uint32_t)p->get_state()->XPR[base + 0];
+  uint32_t v_bits = (uint32_t)p->get_state()->XPR[base + 1];
+  uint32_t lod_bits_in = (uint32_t)p->get_state()->XPR[base + 4];
   float u, v, lod_in;
   memcpy(&u, &u_bits, 4);
   memcpy(&v, &v_bits, 4);
@@ -534,15 +534,15 @@ reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
   uint32_t bits[4];
   for (int c = 0; c < 4; c++) {
     memcpy(&bits[c], &out[c], 4);
-    p->get_state()->FPR.write(base + c, freg(f32(bits[c])));
+    p->get_state()->XPR.write(base + c, (reg_t)(int32_t)bits[c]);
   }
   if (sparse) {
-    // Residency writeback (stex only): f[base+4], after the lod
+    // Residency writeback (stex only): x[base+4], after the lod
     // input in that slot has been consumed above. No residency
     // bitmap exists in this descriptor model, so the resource
     // is fully resident by construction: the resident constant
     // (see the S3 block comment).
-    p->get_state()->FPR.write(base + 4, freg(f32(kResidentCode)));
+    p->get_state()->XPR.write(base + 4, (reg_t)(int32_t)kResidentCode);
     fprintf(stdout,
             "XLgpu stex.%s img=%llu samp=%llu u=0x%08x v=0x%08x lod=0x%08x "
             "r=0x%08x g=0x%08x b=0x%08x a=0x%08x res=0x%08x\n",
@@ -583,7 +583,7 @@ reg_t do_stex(processor_t* p, insn_t insn, reg_t pc) {
 
 // ---------------------------------------------------------------------------
 // S5: SFU approximations (custom-0, funct7 0x20-0x26, funct3=0, rs2=0;
-// rd/rs1 are f-register numbers). The algorithms are the D-ISA-12
+// rd/rs1 are x-register numbers). The algorithms are the D-ISA-12
 // contract algorithms of /Local/chenpeng/lgpu/docs/SFU_Algorithms.md,
 // ported op-for-op from the Mesa interpreter's verified C helper block
 // (lp_lgpu_interp.c, fork commit 962faf2) and re-verified here against
@@ -840,7 +840,7 @@ reg_t do_sfu(processor_t* p, insn_t insn, reg_t pc) {
       insn.rs2() != 0)
     tex_illegal(insn);
   sfu_mxcsr_guard_t guard;  // FTZ/DAZ cleared for the helpers (above)
-  uint32_t in = f32(p->get_state()->FPR[insn.rs1()]).v;
+  uint32_t in = (uint32_t)p->get_state()->XPR[insn.rs1()];
   uint32_t out;
   const char* name;
   switch (funct7) {
@@ -852,7 +852,7 @@ reg_t do_sfu(processor_t* p, insn_t insn, reg_t pc) {
     case 0x25: out = sfu_exp2(in); name = "exp2"; break;
     default:   out = sfu_log2(in); name = "log2"; break;
   }
-  p->get_state()->FPR.write(insn.rd(), freg(f32(out)));
+  p->get_state()->XPR.write(insn.rd(), (reg_t)(int32_t)out);
   fprintf(stdout, "XLgpu sfu.%s in=0x%08x out=0x%08x\n", name, in, out);
   return pc + 4;
 }

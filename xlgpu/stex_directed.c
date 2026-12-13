@@ -2,11 +2,11 @@
 // directed tests for the Spike model, after the 2026-12-07
 // un-reservation ruling: per-form scope mirrors tex exactly.
 //   CASE 1: stex.sample      (funct3 0) executes: texel written
-//           to f[base..base+3], residency (resident constant 1)
-//           to f[base+4] -- f12 is preloaded with garbage to
+//           to x[base..base+3], residency (resident constant 1)
+//           to x[base+4] -- x28 is preloaded with garbage to
 //           prove the write lands.
 //   CASE 2: stex.sample.lod  (funct3 1) executes: the lod input
-//           at f[base+4] is consumed, then overwritten by the
+//           at x[base+4] is consumed, then overwritten by the
 //           residency write -- lod 0.0f in, 0x00000001 out.
 //   CASE 3: stex.gather      (funct3 3, aux 2) traps, as
 //           tex.gather does in this model's scope.
@@ -93,48 +93,48 @@ int main(void) {
 #if CASE == 1
   uint32_t pre = 0xDEADBEEFu;  // garbage in the residency slot
 #else
-  uint32_t pre = 0;            // lod input 0.0f at f[base+4]
+  uint32_t pre = 0;            // lod input 0.0f at x[base+4]
 #endif
   uint32_t r0, r1, r2, r3, r4;
   __asm__ volatile(
       "mv a0, zero\n\tmv a1, zero\n\t"
-      "fmv.w.x f8, %[ub]\n\tfmv.w.x f9, %[vb]\n\t"
-      "fmv.w.x f10, zero\n\tfmv.w.x f11, zero\n\tfmv.w.x f12, %[pre]\n\t"
+      "mv s8, %[ub]\n\tmv s9, %[vb]\n\t"
+      "mv s10, zero\n\tmv s11, zero\n\tmv t3, %[pre]\n\t"
 #if CASE == 1
-      ".word 0x0AB5042Bu\n\t"  // stex.sample     base=8 rs1=a0 rs2=a1
+      ".word 0x0AB50C2Bu\n\t"  // stex.sample     base=24 rs1=a0 rs2=a1
 #else
-      ".word 0x0AB5142Bu\n\t"  // stex.sample.lod base=8 rs1=a0 rs2=a1
+      ".word 0x0AB51C2Bu\n\t"  // stex.sample.lod base=24 rs1=a0 rs2=a1
 #endif
-      "fmv.x.w %[r0], f8\n\tfmv.x.w %[r1], f9\n\t"
-      "fmv.x.w %[r2], f10\n\tfmv.x.w %[r3], f11\n\tfmv.x.w %[r4], f12\n\t"
+      "mv %[r0], s8\n\tmv %[r1], s9\n\t"
+      "mv %[r2], s10\n\tmv %[r3], s11\n\tmv %[r4], t3\n\t"
       : [r0] "=r"(r0), [r1] "=r"(r1), [r2] "=r"(r2), [r3] "=r"(r3),
         [r4] "=r"(r4)
       : [ub] "r"(ub), [vb] "r"(vb), [pre] "r"(pre)
-      : "a0", "a1", "f8", "f9", "f10", "f11", "f12", "memory");
+      : "a0", "a1", "s8", "s9", "s10", "s11", "t3", "memory");
   int fails = 0;
   if (r0 != exp[0]) fails++;
   if (r1 != exp[1]) fails++;
   if (r2 != exp[2]) fails++;
   if (r3 != exp[3]) fails++;
-  if (r4 != 1u) fails++;  // residency: resident constant at f[base+4]
+  if (r4 != 1u) fails++;  // residency: resident constant at x[base+4]
   return fails;
 }
 #else
 int main(void) {
   uint32_t half = 0x3F000000u;  // 0.5f
   __asm__ volatile(
-      "fmv.w.x f8, %[h]\n\tfmv.w.x f9, %[h]\n\t"
-      "fmv.w.x f10, zero\n\tfmv.w.x f11, zero\n\tfmv.w.x f12, zero\n\t"
+      "mv s8, %[h]\n\tmv s9, %[h]\n\t"
+      "mv s10, zero\n\tmv s11, zero\n\tmv t3, zero\n\t"
 #if CASE == 3
-      ".word 0x8AB5342Bu\n\t"  // stex.gather      base=8 rs1=a0 rs2=a1 aux=2
+      ".word 0x8AB53C2Bu\n\t"  // stex.gather      base=24 rs1=a0 rs2=a1 aux=2
 #elif CASE == 4
-      ".word 0x0AB5542Bu\n\t"  // stex.load        base=8 rs1=a0 rs2=a1
+      ".word 0x0AB55C2Bu\n\t"  // stex.load        base=24 rs1=a0 rs2=a1
 #else
-      ".word 0x0AB5242Bu\n\t"  // stex.sample.bias base=8 rs1=a0 rs2=a1
+      ".word 0x0AB52C2Bu\n\t"  // stex.sample.bias base=24 rs1=a0 rs2=a1
 #endif
       :
       : [h] "r"(half)
-      : "f8", "f9", "f10", "f11", "f12", "memory");
+      : "s8", "s9", "s10", "s11", "t3", "memory");
   return 0;  // only reached if no trap fired
 }
 #endif

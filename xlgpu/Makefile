@@ -7,8 +7,8 @@ CLANG ?= $(LLVM_BIN)/clang
 OBJDUMP ?= $(LLVM_BIN)/llvm-objdump
 CXX ?= g++
 
-ISA := rv64imafd_zicsr_zba_zbb_zbs_zca_zfh
-CFLAGS := --target=riscv64 -march=$(ISA) -mabi=lp64d -mcmodel=medany -nostdlib -static \
+ISA := rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin
+CFLAGS := --target=riscv32 -march=$(ISA) -mabi=ilp32 -mcmodel=medany -nostdlib -static -fomit-frame-pointer \
           -T link.ld -I. -O2 -Wall
 
 EXTLIB_CXXFLAGS := -std=c++17 -fPIC -O2 -Wall \

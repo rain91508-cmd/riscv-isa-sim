@@ -5,7 +5,7 @@
 set -u
 cd "$(dirname "$0")"
 SPIKE="${1:-/Local/chenpeng/riscv-isa-sim/build/spike}"
-ISA=rv64imafd_zicsr_zba_zbb_zbs_zca_zfh_xlgpu
+ISA=rv32imac_zicsr_zba_zbb_zbs_zacas_zfinx_zdinx_zhinx_zhinxmin_xlgpu
 
 echo "== sfu harness (extlib) =="
 timeout 600 "$SPIKE" --extlib=./liblgpu.so --isa=$ISA ./sfu_harness.elf > /tmp/sfu_spike_out.txt 2>&1

@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 # cs_gen.py -- S4 SAXPY compute differential: generate cs_cases.h.
 #
+# SUPERSEDED for kernel words at Landing 1 (2026-12-12): the words
+# now come from the M4 block run's bundle4 GPU image, extracted by
+# blocks/checker/m4_cs_diff.py, which writes the same cs_cases.h
+# format into its workdir (copy that file here and `make cs`).
+# This script's log source below is the pre-pivot (RV64) translator
+# output and must not be used for the current base; it is kept for
+# the golden/pattern transcription it documents.
+#
 # Sources of truth, all read verbatim (nothing recomputed by hand):
 #   * kernel words: the "lp_lgpu: CS words:" line of the Mesa LGPU-sim
 #     SAXPY run log (the scalar NIR translator's exact 46-word output).
@@ -46,7 +54,7 @@ def main():
         if "CS words:" in line:
             words = [int(w, 16) for w in line.split("CS words:")[1].split()]
             break
-    assert words is not None and len(words) == 46, words and len(words)
+    assert words is not None and len(words) > 0, words and len(words)
     golden = open(GOLDEN, "rb").read()
     assert len(golden) == 4 * N, len(golden)
     g32 = struct.unpack("<%dI" % N, golden)
