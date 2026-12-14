@@ -94,10 +94,12 @@ int main(void) {
   __asm__ volatile("csrw 0x8f3, %0" ::"r"((uint64_t)(uintptr_t)samp_tab));
   __asm__ volatile("csrw 0x8f4, %0" ::"r"((uint64_t)sizeof(samp_tab)));
 
-  // (c) Directed cases: image handle 0 in a0, sampler handle in a1,
-  // coords x24/x25, lod x28, group base x24 (the handles stay in
-  // a0/a1: the group no longer has a file of its own, so the base
-  // moves out of their way — the translator's base, in fact).
+  // (c) Directed cases: image handle 0 in a0 (the tex word's
+  // rs1), sampler handle in t2 (x7, the fixed staging register).
+  // Landing 2: coords stage into SPR source bank 0 with spr.st
+  // (u/v at slots 0/1 from s8/s9, the lod at slot 2 from t3),
+  // the tex word names source bank 0 / destination bank 2, and
+  // the results come back with an spr.ld.sync into s8..s11.
   int fails = 0;
   for (int i = 0; i < TEX_NUM_CASES; i++) {
     const struct tex_case* tc = &tex_cases[i];
@@ -106,28 +108,33 @@ int main(void) {
     uint32_t r0, r1, r2, r3;
     if (tc->is_lod) {
       __asm__ volatile(
-          "mv a0, %[ih]\n\tmv a1, %[sh]\n\t"
-          "mv s8, %[ub]\n\tmv s9, %[vb]\n\t"
-          "mv s10, zero\n\tmv s11, zero\n\tmv t3, %[lb]\n\t"
+          "mv a0, %[ih]\n\tmv t2, %[sh]\n\t"
+          "mv s8, %[ub]\n\tmv s9, %[vb]\n\tmv t3, %[lb]\n\t"
+          ".word %[stu]\n\t.word %[stl]\n\t"
           ".word %[w]\n\t"
+          ".word %[ldr]\n\t"
           "mv %[r0], s8\n\tmv %[r1], s9\n\t"
           "mv %[r2], s10\n\tmv %[r3], s11\n\t"
           : [r0] "=r"(r0), [r1] "=r"(r1), [r2] "=r"(r2), [r3] "=r"(r3)
           : [ih] "r"(ih), [sh] "r"(sh), [ub] "r"(ub), [vb] "r"(vb),
-            [lb] "r"(lb), [w] "i"(TEX_WORD_SAMPLE_LOD)
-          : "a0", "a1", "s8", "s9", "s10", "s11", "t3", "memory");
+            [lb] "r"(lb), [w] "i"(TEX_WORD_SAMPLE_LOD),
+            [stu] "i"(SPR_WORD_ST_UV), [stl] "i"(SPR_WORD_ST_LOD),
+            [ldr] "i"(SPR_WORD_LD_RES)
+          : "a0", "t2", "s8", "s9", "s10", "s11", "t3", "memory");
     } else {
       __asm__ volatile(
-          "mv a0, %[ih]\n\tmv a1, %[sh]\n\t"
+          "mv a0, %[ih]\n\tmv t2, %[sh]\n\t"
           "mv s8, %[ub]\n\tmv s9, %[vb]\n\t"
-          "mv s10, zero\n\tmv s11, zero\n\tmv t3, %[lb]\n\t"
+          ".word %[stu]\n\t"
           ".word %[w]\n\t"
+          ".word %[ldr]\n\t"
           "mv %[r0], s8\n\tmv %[r1], s9\n\t"
           "mv %[r2], s10\n\tmv %[r3], s11\n\t"
           : [r0] "=r"(r0), [r1] "=r"(r1), [r2] "=r"(r2), [r3] "=r"(r3)
           : [ih] "r"(ih), [sh] "r"(sh), [ub] "r"(ub), [vb] "r"(vb),
-            [lb] "r"(lb), [w] "i"(TEX_WORD_SAMPLE)
-          : "a0", "a1", "s8", "s9", "s10", "s11", "t3", "memory");
+            [lb] "r"(lb), [w] "i"(TEX_WORD_SAMPLE),
+            [stu] "i"(SPR_WORD_ST_UV), [ldr] "i"(SPR_WORD_LD_RES)
+          : "a0", "t2", "s8", "s9", "s10", "s11", "t3", "memory");
     }
     tex_results[i][0] = r0;
     tex_results[i][1] = r1;

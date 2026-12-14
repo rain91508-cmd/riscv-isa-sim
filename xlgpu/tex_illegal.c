@@ -57,17 +57,21 @@ int main(void) {
   sh = 8;  // misaligned sampler handle
 #endif
   uint32_t half = 0x3F000000u;  // 0.5f
+  // Landing 2: the sampler handle rides t2 (x7); the coords
+  // stage into SPR bank 0 (irrelevant here — every case traps
+  // on a check that fires before the slots are read, except
+  // CASE 2's funct3 check, which fires first of all).
   __asm__ volatile(
-      "mv a0, %[ih]\n\tmv a1, %[sh]\n\t"
+      "mv a0, %[ih]\n\tmv t2, %[sh]\n\t"
       "mv s8, %[h]\n\tmv s9, %[h]\n\t"
-      "mv s10, zero\n\tmv s11, zero\n\tmv t3, zero\n\t"
+      ".word 0x0C300C2Bu\n\t"  // spr.st bank0 base24 mask 0x03 (u, v)
 #if CASE == 2
-      ".word 0x06B52C2Bu\n\t"  // enc_tex(funct3=2, base=24, rs1=a0, rs2=a1)
+      ".word 0x0605212Bu\n\t"  // enc_tex(funct3=2, dst=2, rs1=a0, src=0)
 #else
-      ".word 0x06B50C2Bu\n\t"  // enc_tex(funct3=0, base=24, rs1=a0, rs2=a1)
+      ".word 0x0605012Bu\n\t"  // enc_tex(funct3=0, dst=2, rs1=a0, src=0)
 #endif
       :
       : [ih] "r"(ih), [sh] "r"(sh), [h] "r"(half)
-      : "a0", "a1", "s8", "s9", "s10", "s11", "t3", "memory");
+      : "a0", "t2", "s8", "s9", "memory");
   return 0;  // only reached if no trap fired
 }

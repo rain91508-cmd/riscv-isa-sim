@@ -2,12 +2,12 @@
 // directed tests for the Spike model, after the 2026-12-07
 // un-reservation ruling: per-form scope mirrors tex exactly.
 //   CASE 1: stex.sample      (funct3 0) executes: texel written
-//           to x[base..base+3], residency (resident constant 1)
-//           to x[base+4] -- x28 is preloaded with garbage to
-//           prove the write lands.
+//           to destination bank slots 0..3, residency (resident
+//           constant 1) to destination slot 4 (Landing 2 bank
+//           model; operands stage in source bank 0).
 //   CASE 2: stex.sample.lod  (funct3 1) executes: the lod input
-//           at x[base+4] is consumed, then overwritten by the
-//           residency write -- lod 0.0f in, 0x00000001 out.
+//           at source slot 2 is consumed; the residency write
+//           lands at destination slot 4 as in case 1.
 //   CASE 3: stex.gather      (funct3 3, aux 2) traps, as
 //           tex.gather does in this model's scope.
 //   CASE 4: stex.load        (funct3 5) traps, as tex.load does.
@@ -91,32 +91,41 @@ int main(void) {
 
   uint32_t ub = fbits(0.5f), vb = fbits(0.25f);
 #if CASE == 1
-  uint32_t pre = 0xDEADBEEFu;  // garbage in the residency slot
+  uint32_t pre = 0xDEADBEEFu;  // garbage staged at the lod slot
+                              // (case 1 carries no lod operand;
+                              // the slot is simply never read)
 #else
-  uint32_t pre = 0;            // lod input 0.0f at x[base+4]
+  uint32_t pre = 0;            // lod input 0.0f at source slot 2
 #endif
   uint32_t r0, r1, r2, r3, r4;
+  // Landing 2: handles in a0 (rs1) and t2 (the fixed sampler
+  // staging register); u/v/lod stage into SPR source bank 0;
+  // results read back from destination bank 2 with spr.ld.sync,
+  // the residency code from destination slot 4 into t3.
   __asm__ volatile(
-      "mv a0, zero\n\tmv a1, zero\n\t"
-      "mv s8, %[ub]\n\tmv s9, %[vb]\n\t"
-      "mv s10, zero\n\tmv s11, zero\n\tmv t3, %[pre]\n\t"
+      "mv a0, zero\n\tmv t2, zero\n\t"
+      "mv s8, %[ub]\n\tmv s9, %[vb]\n\tmv t3, %[pre]\n\t"
+      ".word 0x0C300C2Bu\n\t"  // spr.st      bank0 base24 mask 0x03
+      ".word 0x0C400E2Bu\n\t"  // spr.st      bank0 base28 mask 0x04
 #if CASE == 1
-      ".word 0x0AB50C2Bu\n\t"  // stex.sample     base=24 rs1=a0 rs2=a1
+      ".word 0x0A05012Bu\n\t"  // stex.sample     dst=2 rs1=a0 src=0
 #else
-      ".word 0x0AB51C2Bu\n\t"  // stex.sample.lod base=24 rs1=a0 rs2=a1
+      ".word 0x0A05112Bu\n\t"  // stex.sample.lod dst=2 rs1=a0 src=0
 #endif
+      ".word 0xCCF10C2Bu\n\t"  // spr.ld.sync bank2 base24 mask 0x0F
+      ".word 0xCD010E2Bu\n\t"  // spr.ld.sync bank2 base28 mask 0x10
       "mv %[r0], s8\n\tmv %[r1], s9\n\t"
       "mv %[r2], s10\n\tmv %[r3], s11\n\tmv %[r4], t3\n\t"
       : [r0] "=r"(r0), [r1] "=r"(r1), [r2] "=r"(r2), [r3] "=r"(r3),
         [r4] "=r"(r4)
       : [ub] "r"(ub), [vb] "r"(vb), [pre] "r"(pre)
-      : "a0", "a1", "s8", "s9", "s10", "s11", "t3", "memory");
+      : "a0", "t2", "s8", "s9", "s10", "s11", "t3", "memory");
   int fails = 0;
   if (r0 != exp[0]) fails++;
   if (r1 != exp[1]) fails++;
   if (r2 != exp[2]) fails++;
   if (r3 != exp[3]) fails++;
-  if (r4 != 1u) fails++;  // residency: resident constant at x[base+4]
+  if (r4 != 1u) fails++;  // residency: resident constant at dst slot 4
   return fails;
 }
 #else
@@ -124,17 +133,17 @@ int main(void) {
   uint32_t half = 0x3F000000u;  // 0.5f
   __asm__ volatile(
       "mv s8, %[h]\n\tmv s9, %[h]\n\t"
-      "mv s10, zero\n\tmv s11, zero\n\tmv t3, zero\n\t"
+      ".word 0x0C300C2Bu\n\t"  // spr.st bank0 base24 mask 0x03
 #if CASE == 3
-      ".word 0x8AB53C2Bu\n\t"  // stex.gather      base=24 rs1=a0 rs2=a1 aux=2
+      ".word 0x8A05312Bu\n\t"  // stex.gather      dst=2 rs1=a0 src=0 aux=2
 #elif CASE == 4
-      ".word 0x0AB55C2Bu\n\t"  // stex.load        base=24 rs1=a0 rs2=a1
+      ".word 0x0A05512Bu\n\t"  // stex.load        dst=2 rs1=a0 src=0
 #else
-      ".word 0x0AB52C2Bu\n\t"  // stex.sample.bias base=24 rs1=a0 rs2=a1
+      ".word 0x0A05212Bu\n\t"  // stex.sample.bias dst=2 rs1=a0 src=0
 #endif
       :
       : [h] "r"(half)
-      : "s8", "s9", "s10", "s11", "t3", "memory");
+      : "s8", "s9", "memory");
   return 0;  // only reached if no trap fired
 }
 #endif

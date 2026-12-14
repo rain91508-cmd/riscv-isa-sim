@@ -272,6 +272,18 @@ reg_t g_wgid_x = 0, g_wgid_y = 0, g_wgid_z = 0;
 reg_t g_imgtab_base = 0, g_imgtab_bytes = 0;
 reg_t g_samptab_base = 0, g_samptab_bytes = 0;
 
+// SPR file (Landing 2): 256 registers of 32 bits, organized as
+// 32 banks of 8 slots (docs/LGPU_SPR_RV32_Design.md section
+// 1.1), plus the per-bank outstanding-operation bits (section
+// 1.4). This model is a single-thread scalar oracle: the SPR
+// state is one lane's worth, and tex execution is synchronous,
+// so a busy bit is set for the duration of a tex op and always
+// clear again at an instruction boundary -- the sync transfer
+// form's wait is the "operation completed" outcome by
+// construction, exactly as in the Mesa interpreters.
+uint32_t g_spr[256];
+uint32_t g_spr_busy = 0;
+
 class xlgpu_rw_csr_t : public csr_t {
  public:
   xlgpu_rw_csr_t(processor_t* proc, reg_t addr, reg_t* slot)
@@ -410,23 +422,117 @@ reg_t do_iatom(processor_t* p, insn_t insn, reg_t pc) {
 
 // spr transfer group (pinned 2026-12-08): funct7 low-5 tag 0x06
 // on custom-1, beside stex -- the GPR<->SPR bulk transfers of the
-// SPR redesign (docs/LGPU_SPR_RV32_Design.md section 1.2). The
-// encoding was pinned ahead of Landing 2; this model has no SPR
-// state, so every form is reserved here -- the handler exists so
-// the group decodes to a deliberate illegal instruction, never
-// to another group's handler.
+// SPR redesign (docs/LGPU_SPR_RV32_Design.md sections 1.2/1.3).
+// Executed since Landing 2: aux bit0 is the direction (0 = spr.st
+// GPR->SPR, 1 = spr.ld SPR->GPR), aux bit1 the sync form; the
+// rs1 field names the bank, the rd field the GPR base, and the
+// 8-bit slot mask rides in rs2 (mask[4:0]) and the funct3
+// position (mask[7:5]). Rank-order pairing: the k-th set mask
+// bit pairs with GPR[base+k]. popcount > 4, or a dense GPR group
+// running off the register file, is an illegal encoding. The
+// sync form waits for the bank's outstanding tex op; execution
+// here is synchronous, so the wait finds the operation complete.
 reg_t do_sprx(processor_t* p, insn_t insn, reg_t pc) {
-  (void)p; (void)pc;
-  tex_illegal(insn);
+  uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
+  const unsigned aux = funct7 >> 5;
+  const unsigned bank = insn.rs1();
+  const unsigned base = insn.rd();
+  const unsigned mask = insn.rs2() | (insn.funct3() << 5);
+  unsigned cnt = 0;
+  for (unsigned s = 0; s < 8; s++)
+    if (mask & (1u << s)) cnt++;
+  if (cnt > 4 || base + cnt > 32) tex_illegal(insn);
+  if (aux & 2) g_spr_busy &= ~(1u << bank);  // sync wait (see above)
+  unsigned k = 0;
+  for (unsigned s = 0; s < 8; s++) {
+    if (!(mask & (1u << s))) continue;
+    if (aux & 1)
+      p->get_state()->XPR.write(base + k,
+                                (reg_t)(int32_t)g_spr[bank * 8 + s]);
+    else
+      g_spr[bank * 8 + s] = (uint32_t)p->get_state()->XPR[base + k];
+    k++;
+  }
+  return pc + 4;
 }
 
 // spr push/pop group (pinned 2026-12-08): funct7 low-5 tag 0x07
 // on custom-1 -- bulk save/restore of SPR banks to and from the
-// per-lane stack. Reserved in this model for the same reason as
-// the transfer group above.
+// per-lane stack. Executed since Landing 2 (design section
+// 1.5): funct3 0 = push, 1 = pop; aux = banks-1 (0 = one bank,
+// 1 = two consecutive banks; 2/3 reserved); the rs1 field names
+// the first bank and the rs2/rd fields are 0. The banks move
+// through the ordinary stack (x2): push decrements the pointer
+// by 32 bytes per bank and stores the banks in slot order
+// starting at the new pointer; pop is the exact inverse. This
+// model is a single thread: every lane participates.
 reg_t do_sprpp(processor_t* p, insn_t insn, reg_t pc) {
-  (void)p; (void)pc;
-  tex_illegal(insn);
+  uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
+  const unsigned aux = funct7 >> 5;
+  const unsigned bank = insn.rs1();
+  if (insn.funct3() > 1 || aux > 1 || insn.rd() != 0 ||
+      insn.rs2() != 0 || bank + aux + 1 > 32)
+    tex_illegal(insn);
+  const unsigned nbanks = aux + 1;
+  auto* mmu = p->get_mmu();
+  reg_t sp = p->get_state()->XPR[2];
+  if (insn.funct3() == 0) {  // push
+    sp -= 32 * nbanks;
+    reg_t addr = sp;
+    for (unsigned b = 0; b < nbanks; b++)
+      for (unsigned s = 0; s < 8; s++, addr += 4)
+        mmu->store<uint32_t>(addr, g_spr[(bank + b) * 8 + s]);
+    p->get_state()->XPR.write(2, sp);
+  } else {  // pop
+    reg_t addr = sp;
+    for (unsigned b = 0; b < nbanks; b++)
+      for (unsigned s = 0; s < 8; s++, addr += 4)
+        g_spr[(bank + b) * 8 + s] = mmu->load<uint32_t>(addr);
+    p->get_state()->XPR.write(2, sp + 32 * nbanks);
+  }
+  return pc + 4;
+}
+
+// Descriptor-query group (Landing 2): funct7 = 0x08 on custom-1
+// -- the size/levels/samples query that left the tex group under
+// ruling 7(c) (docs/LGPU_SPR_RV32_Design.md section 2.2).
+// Register result by construction: rd names the result register
+// (the packed pair base for size), rs1 the image-handle
+// register, rs2 the lod register (size only); aux must be 0.
+// size packs width | height<<16 into rd and depth | levels<<16
+// into rd+1, levels writes the level count, samples the sample
+// count. This model's descriptor record carries no sample
+// count, so dquery.samples traps here -- a scope limit of the
+// oracle's descriptor model, recorded in the landing record.
+reg_t do_dquery(processor_t* p, insn_t insn, reg_t pc) {
+  uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
+  if (funct7 != 0x08) tex_illegal(insn);
+  const uint32_t funct3 = insn.funct3();
+  if (funct3 > 2) tex_illegal(insn);
+  if (g_imgtab_bytes == 0) tex_illegal(insn);
+  reg_t handle = p->get_state()->XPR[insn.rs1()];
+  img_desc_t d0 = tex_read_img_desc(p, insn, handle, 0);
+  const unsigned rd = insn.rd();
+  if (funct3 == 1) {  // levels
+    p->get_state()->XPR.write(rd, (reg_t)d0.levels);
+  } else if (funct3 == 0) {  // size
+    if (rd + 1 > 31) tex_illegal(insn);
+    reg_t level = p->get_state()->XPR[insn.rs2()];
+    uint64_t result = 0;
+    if (level < d0.levels) {
+      img_desc_t e = tex_read_img_desc(p, insn, handle,
+                                       (uint32_t)level);
+      result = (uint64_t)(e.width & 0xFFFF) |
+               ((uint64_t)(e.height & 0xFFFF) << 16) |
+               ((uint64_t)(e.depth & 0xFFFF) << 32) |
+               ((uint64_t)d0.levels << 48);
+    }
+    p->get_state()->XPR.write(rd, (reg_t)(uint32_t)result);
+    p->get_state()->XPR.write(rd + 1, (reg_t)(uint32_t)(result >> 32));
+  } else {  // samples: no sample count in this descriptor model
+    tex_illegal(insn);
+  }
+  return pc + 4;
 }
 
 // Residency code written by executed stex forms: nonzero =
@@ -438,19 +544,30 @@ constexpr uint32_t kResidentCode = 1u;
 // Shared execution for tex.sample / tex.sample.lod and their
 // stex counterparts: identical sampling; the stex forms
 // (sparse=true) validate against the stex group tag and add
-// the residency writeback at f[base+4].
+// the residency writeback at destination bank slot 4. Landing
+// 2 bank model: the rd field is the destination SPR bank and
+// the rs2 field the source SPR bank; the sampler handle rides
+// the fixed staging register x7 (t2) by convention. This
+// model's scope is 2D targets, whose layouts never cross slot
+// 7 (u, v, lod at source slots 0, 1, 2), so the
+// destination-second-bank aux flag is out of scope here; the
+// source flag is accepted (it asserts a two-bank layout the
+// reads below never reach). The destination bank's busy bit is
+// set for the duration of the op (synchronous execution).
 reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
   uint32_t funct3 = insn.funct3();
   uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
-  if ((funct7 & 0x1F) != (sparse ? 0x05u : 0x03u) || (funct7 >> 5) != 0)
+  if ((funct7 & 0x1F) != (sparse ? 0x05u : 0x03u) ||
+      ((funct7 >> 5) & 2) != 0)
     tex_illegal(insn);
   if (funct3 != 0 && funct3 != 1) tex_illegal(insn);  // S3 scope only
-  unsigned base = insn.rd();
-  if (base + 4 > 31) tex_illegal(insn);
+  unsigned dbank = insn.rd();
+  unsigned sbank = insn.rs2();
   if (g_imgtab_bytes == 0 || g_samptab_bytes == 0) tex_illegal(insn);
+  g_spr_busy |= 1u << dbank;
 
   reg_t img_handle = p->get_state()->XPR[insn.rs1()];
-  reg_t samp_handle = p->get_state()->XPR[insn.rs2()];
+  reg_t samp_handle = p->get_state()->XPR[7];
 
   // Sampler descriptor (D-ISA-13 bounds/alignment).
   if ((samp_handle & 15) != 0 || samp_handle + 16 > g_samptab_bytes)
@@ -482,10 +599,12 @@ reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
   if (d0.levels == 0) tex_illegal(insn);
   int levels = d0.levels;
 
-  // Read the in-place x-register group BEFORE writing results.
-  uint32_t u_bits = (uint32_t)p->get_state()->XPR[base + 0];
-  uint32_t v_bits = (uint32_t)p->get_state()->XPR[base + 1];
-  uint32_t lod_bits_in = (uint32_t)p->get_state()->XPR[base + 4];
+  // Read the source bank's slots BEFORE writing results:
+  // u/v at slots 0/1, the lod at slot 2 (the packed position
+  // after the two spatial coordinates, slot table section 2).
+  uint32_t u_bits = g_spr[sbank * 8 + 0];
+  uint32_t v_bits = g_spr[sbank * 8 + 1];
+  uint32_t lod_bits_in = g_spr[sbank * 8 + 2];
   float u, v, lod_in;
   memcpy(&u, &u_bits, 4);
   memcpy(&v, &v_bits, 4);
@@ -534,15 +653,15 @@ reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
   uint32_t bits[4];
   for (int c = 0; c < 4; c++) {
     memcpy(&bits[c], &out[c], 4);
-    p->get_state()->XPR.write(base + c, (reg_t)(int32_t)bits[c]);
+    g_spr[dbank * 8 + c] = bits[c];
   }
+  g_spr_busy &= ~(1u << dbank);
   if (sparse) {
-    // Residency writeback (stex only): x[base+4], after the lod
-    // input in that slot has been consumed above. No residency
-    // bitmap exists in this descriptor model, so the resource
-    // is fully resident by construction: the resident constant
-    // (see the S3 block comment).
-    p->get_state()->XPR.write(base + 4, (reg_t)(int32_t)kResidentCode);
+    // Residency writeback (stex only): destination bank slot 4.
+    // No residency bitmap exists in this descriptor model, so
+    // the resource is fully resident by construction: the
+    // resident constant (see the S3 block comment).
+    g_spr[dbank * 8 + 4] = kResidentCode;
     fprintf(stdout,
             "XLgpu stex.%s img=%llu samp=%llu u=0x%08x v=0x%08x lod=0x%08x "
             "r=0x%08x g=0x%08x b=0x%08x a=0x%08x res=0x%08x\n",
@@ -568,7 +687,8 @@ reg_t do_tex(processor_t* p, insn_t insn, reg_t pc) {
 // stex group (pinned 2026-12-07): funct7 low-5 tag 0x05 on
 // custom-1, beside tex and iatom -- the sparse tex/image forms,
 // mirroring tex's funct3 space; every executed form additionally
-// writes the per-lane residency code to f[base+4]. Un-reserved
+// writes the per-lane residency code to destination bank slot 4.
+// Un-reserved
 // by the user's ruling of 2026-12-07: per-form scope mirrors
 // tex exactly -- sample / sample.lod execute (through
 // tex_sample_exec, with the residency writeback); sample.bias /
@@ -900,12 +1020,18 @@ class xlgpu_t : public extension_t {
       // counterparts do.
       {0x0A00002B, 0x3E00007F, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex},
       // spr transfer group (2026-12-08): (funct7 & 0x1F) == 0x06
-      // on custom-1; encoding pinned ahead of Landing 2, reserved
-      // in this model -- do_sprx traps for every form.
+      // on custom-1; executed since Landing 2 -- do_sprx moves
+      // the masked slot group between the GPRs and one SPR bank.
       {0x0C00002B, 0x3E00007F, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx},
       // spr push/pop group (2026-12-08): (funct7 & 0x1F) == 0x07
-      // on custom-1; reserved likewise -- do_sprpp traps.
+      // on custom-1; executed since Landing 2 -- do_sprpp moves
+      // 1-2 banks through the stack (x2).
       {0x0E00002B, 0x3E00007F, do_sprpp, do_sprpp, do_sprpp, do_sprpp, do_sprpp, do_sprpp, do_sprpp, do_sprpp},
+      // descriptor-query group (Landing 2): funct7 == 0x08 on
+      // custom-1 (aux is part of the tag value: it must be 0);
+      // funct3 selects size / levels / samples, validated in
+      // do_dquery.
+      {0x1000002B, 0x3E00007F, do_dquery, do_dquery, do_dquery, do_dquery, do_dquery, do_dquery, do_dquery, do_dquery},
       // SFU group (S5): custom-0 funct7 0x20-0x26, funct3=0, rs2=0
       // (mask covers funct7, rs2, funct3, opcode); do_sfu re-checks.
       {0x4000000B, 0xFFF0707F, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu, do_sfu},
@@ -954,6 +1080,9 @@ class xlgpu_t : public extension_t {
       new disasm_insn_t("spr.ld.sync", 0xCC00002B, 0xFE00007F, {}),
       new disasm_insn_t("spr.push", 0x0E00002B, 0x3E00707F, {}),
       new disasm_insn_t("spr.pop", 0x0E00102B, 0x3E00707F, {}),
+      new disasm_insn_t("dquery.size", 0x1000002B, 0x3E00707F, {}),
+      new disasm_insn_t("dquery.levels", 0x1000102B, 0x3E00707F, {}),
+      new disasm_insn_t("dquery.samples", 0x1000202B, 0x3E00707F, {}),
       new disasm_insn_t("sfu.rcp", 0x4000000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.rsqrt", 0x4200000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.sqrt.approx", 0x4400000B, 0xFFF0707F, {}),
