@@ -89,6 +89,6 @@ stex: stex_directed_1.elf stex_directed_2.elf stex_directed_3.elf stex_directed_
 spr_directed_%.elf: spr_directed.c start.S link.ld
 	$(CLANG) $(CFLAGS) -DCASE=$* spr_directed.c start.S -o $@
 
-spr: spr_directed_1.elf spr_directed_2.elf spr_directed_3.elf spr_directed_4.elf spr_directed_5.elf spr_directed_6.elf spr_directed_7.elf spr_directed_8.elf spr_directed_9.elf spr_directed_10.elf spr_directed_11.elf spr_directed_12.elf
+spr: spr_directed_1.elf spr_directed_2.elf spr_directed_3.elf spr_directed_4.elf spr_directed_5.elf spr_directed_6.elf spr_directed_7.elf spr_directed_8.elf spr_directed_9.elf spr_directed_10.elf spr_directed_11.elf spr_directed_12.elf spr_directed_13.elf spr_directed_14.elf spr_directed_15.elf spr_directed_16.elf
 
 .PHONY: all directed clean tex cs sfu far stex spr

@@ -13,12 +13,14 @@ import lgpu_isa
 from tex_oracle import fbits, expected
 from tex_cases_def import SAMPLERS, CASES
 
-# Landing 2 bank model: operands stage into SPR source bank 0
-# and results land in destination bank 2; the image handle
-# rides a0 (the word's rs1) and the sampler handle the fixed
-# staging register t2 (x7).
-DST_BANK, SRC_BANK = 2, 0
-RS1 = 10  # a0 = image handle
+# Landing 3 bank model (mirrors the translator's convention):
+# operands stage through the GPR window into SPR source bank
+# 3 and results land in destination bank 5 -- the window
+# triple at base 3 -- and the image handle rides t1 (x6, the
+# word's rs1), the sampler handle t2 (x7, pinned by grill
+# item 3, 2026-12-14).
+DST_BANK, SRC_BANK = 5, 3
+RS1 = 6  # t1 = image handle
 
 def samp_bytes(s):
     b = bytearray(16)
@@ -36,13 +38,13 @@ def main():
     out.append('#include <stdint.h>')
     out.append('#define TEX_WORD_SAMPLE 0x%08Xu' % lgpu_isa.enc_tex(0, DST_BANK, RS1, SRC_BANK, 0))
     out.append('#define TEX_WORD_SAMPLE_LOD 0x%08Xu' % lgpu_isa.enc_tex(1, DST_BANK, RS1, SRC_BANK, 0))
-    # SPR staging words for the harness: u/v into source bank
-    # slots 0/1 from s8/s9, the lod into slot 2 from t3, and the
-    # result readback (sync form) from destination bank slots
-    # 0..3 into s8..s11.
-    out.append('#define SPR_WORD_ST_UV 0x%08Xu' % lgpu_isa.enc_sprx(0, SRC_BANK, 24, 0x03))
-    out.append('#define SPR_WORD_ST_LOD 0x%08Xu' % lgpu_isa.enc_sprx(0, SRC_BANK, 28, 0x04))
-    out.append('#define SPR_WORD_LD_RES 0x%08Xu' % lgpu_isa.enc_sprx(3, DST_BANK, 24, 0x0F))
+    # SPR staging words for the harness (Landing 3): the
+    # window switches that bracket the tex word -- map the
+    # source/destination triple (base = SRC_BANK) before, and
+    # the home triple (base 0) after. The harness moves values
+    # through the window registers between the switches.
+    out.append('#define SPR_WORD_MAP_SRC 0x%08Xu' % lgpu_isa.enc_sprmap(SRC_BANK))
+    out.append('#define SPR_WORD_MAP_HOME 0x%08Xu' % lgpu_isa.enc_sprmap(0))
     out.append('#define TEX_NUM_SAMPLERS %d' % len(SAMPLERS))
     out.append('#define TEX_NUM_CASES %d' % len(CASES))
     out.append('static const uint8_t tex_samplers[TEX_NUM_SAMPLERS][16] = {')

@@ -20,12 +20,11 @@
 //   stex.sample / stex.sample.lod: custom-1 stex group (tag 0x05),
 //             same executed scope as tex, plus the residency
 //             writeback at x[base+4] (see the S3 block below).
-//   spr.st / spr.ld (+ .sync forms): custom-1 spr transfer group
-//             (tag 0x06); spr.push / spr.pop: custom-1 spr push/pop
-//             group (tag 0x07) -- the SPR redesign's encodings,
-//             pinned 2026-12-08 ahead of Landing 2 and RESERVED in
-//             this model: both groups decode/disassemble and trap
-//             (do_sprx / do_sprpp below), like iatom.
+//   spr.map / spr.map.sync: custom-1 spr window switch group
+//             (tag 0x06, Landing 3 -- replaces the retired spr
+//             transfer group of the 2026-12-08 pin); spr.push /
+//             spr.pop: custom-1 spr push/pop group (tag 0x07),
+//             unchanged. Executed below (do_sprmap / do_sprpp).
 //   SFU (S5): custom-0, funct7 0x20-0x26 (rcp/rsqrt/sqrt.approx/
 //             sin/cos/exp2/log2), funct3=0, rs2=0, rd/rs1 x-regs;
 //             algorithms per docs/SFU_Algorithms.md (see the S5
@@ -77,6 +76,20 @@ namespace {
 reg_t g_capture_addr = 0;
 reg_t g_interp_base = 0;  // M1: interp launch state (CSR 0x8F5)
 bool g_dead = false;
+
+extern uint32_t g_spr_base;
+
+// The SPR window mapping CSR (lgpu.sprmap, 0x8DA; Landing 3):
+// read returns the current window base; writes are illegal
+// (unlogged_write fails), the mapping changes only through
+// spr.map -- the read-only discipline of every Xlgpu CSR here.
+class xlgpu_sprmap_csr_t : public csr_t {
+ public:
+  xlgpu_sprmap_csr_t(processor_t* proc, reg_t addr) : csr_t(proc, addr) {}
+  reg_t read() const noexcept override { return g_spr_base; }
+ protected:
+  bool unlogged_write(const reg_t) noexcept override { return false; }
+};
 
 class xlgpu_const_csr_t : public csr_t {
  public:
@@ -278,11 +291,17 @@ reg_t g_samptab_base = 0, g_samptab_bytes = 0;
 // 1.4). This model is a single-thread scalar oracle: the SPR
 // state is one lane's worth, and tex execution is synchronous,
 // so a busy bit is set for the duration of a tex op and always
-// clear again at an instruction boundary -- the sync transfer
+// clear again at an instruction boundary -- the sync switch
 // form's wait is the "operation completed" outcome by
 // construction, exactly as in the Mesa interpreters.
+// Landing 3 adds the window mapping state: g_spr_base is the
+// base bank of the 3-bank window backing x8..x31 (CSR
+// lgpu.sprmap, 0x8DA; reset 0). g_spr[] stays the canonical
+// storage; XPR[8..31] is the window's cache, reconciled by the
+// spr_flush_window / spr_load_window / spr_sync_bank helpers.
 uint32_t g_spr[256];
 uint32_t g_spr_busy = 0;
+uint32_t g_spr_base = 0;
 
 class xlgpu_rw_csr_t : public csr_t {
  public:
@@ -306,6 +325,15 @@ struct img_desc_t {
   uint64_t base_va;
   uint32_t row_stride, img_stride, width, height, depth;
   uint8_t format, target, tiling, levels;
+  // Sample count (grill item 4, ruled 2026-12-14, folded into
+  // Landing 3 as a Spike-only item): the D-ISA-13 byte record
+  // carries no sample count, so the field is populated at the
+  // fill site below with this model's invariant -- every image
+  // this model can sample is single-sample (its tex scope is
+  // 2D non-MS), the same value the block checker's reference
+  // decoder carries (tex_refd.c nr_samples = 1). The block
+  // model's descriptor is NOT widened under this ruling.
+  uint32_t samples;
 };
 
 struct samp_desc_t {
@@ -332,6 +360,7 @@ img_desc_t tex_read_img_desc(processor_t* p, insn_t insn, reg_t handle,
   d.target = mmu->load<uint8_t>(a + 29);
   d.tiling = mmu->load<uint8_t>(a + 30);
   d.levels = mmu->load<uint8_t>(a + 31);
+  d.samples = 1;  // see the img_desc_t comment (grill item 4)
   return d;
 }
 
@@ -420,39 +449,58 @@ reg_t do_iatom(processor_t* p, insn_t insn, reg_t pc) {
   tex_illegal(insn);
 }
 
-// spr transfer group (pinned 2026-12-08): funct7 low-5 tag 0x06
-// on custom-1, beside stex -- the GPR<->SPR bulk transfers of the
-// SPR redesign (docs/LGPU_SPR_RV32_Design.md sections 1.2/1.3).
-// Executed since Landing 2: aux bit0 is the direction (0 = spr.st
-// GPR->SPR, 1 = spr.ld SPR->GPR), aux bit1 the sync form; the
-// rs1 field names the bank, the rd field the GPR base, and the
-// 8-bit slot mask rides in rs2 (mask[4:0]) and the funct3
-// position (mask[7:5]). Rank-order pairing: the k-th set mask
-// bit pairs with GPR[base+k]. popcount > 4, or a dense GPR group
-// running off the register file, is an illegal encoding. The
-// sync form waits for the bank's outstanding tex op; execution
-// here is synchronous, so the wait finds the operation complete.
-reg_t do_sprx(processor_t* p, insn_t insn, reg_t pc) {
+// Landing 3 window discipline (swap-on-switch): g_spr[] is
+// the canonical SPR storage and XPR[8..31] is the mapped
+// window's cache. Flush before every centralized g_spr read
+// path (tex source reads, spr.push), reload or sync after
+// every g_spr write path (tex destination writes, spr.pop),
+// and flush + load across a switch. Ordinary instructions
+// only ever touch XPR, so between flush points the cache is
+// the value of the mapped banks and g_spr is the value of
+// every other bank.
+static void spr_flush_window(processor_t* p) {
+  for (unsigned i = 0; i < 24; i++)
+    g_spr[g_spr_base * 8 + i] = (uint32_t)p->get_state()->XPR[8 + i];
+}
+static void spr_load_window(processor_t* p) {
+  for (unsigned i = 0; i < 24; i++)
+    p->get_state()->XPR.write(8 + i,
+                              (reg_t)(int32_t)g_spr[g_spr_base * 8 + i]);
+}
+static void spr_sync_bank(processor_t* p, unsigned bank) {
+  if (bank < g_spr_base || bank > g_spr_base + 2) return;
+  for (unsigned s = 0; s < 8; s++)
+    p->get_state()->XPR.write(8 + (bank - g_spr_base) * 8 + s,
+                              (reg_t)(int32_t)g_spr[bank * 8 + s]);
+}
+
+// spr window switch group (Landing 3): funct7 low-5 tag 0x06
+// on custom-1 -- spr.map / spr.map.sync, replacing the retired
+// spr transfer group (the 2026-12-08 pin's spr.st / spr.ld
+// forms are gone; a Landing-2 transfer word decodes here as
+// a switch whose base is the old word's bank field). The rs1
+// field names the target base bank (0..29; 30/31 are illegal
+// -- the triple base..base+2 must fit the 32 banks). aux bit0
+// is the wait form (grill item 2, ruled 2026-12-14: the switch
+// stalls until the target banks are idle; execution here is
+// synchronous, so the wait finds them idle by construction,
+// and the busy bits are cleared for parity with the retired
+// sync transfer). aux bit1 is the divergent-context marker,
+// translator elimination-pass metadata, ignored here. A wait
+// switch to the current base is a pure wait. The switch
+// itself: flush the old window, set the base, load the new
+// window; CSR lgpu.sprmap reads the base back.
+reg_t do_sprmap(processor_t* p, insn_t insn, reg_t pc) {
   uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
   const unsigned aux = funct7 >> 5;
-  const unsigned bank = insn.rs1();
-  const unsigned base = insn.rd();
-  const unsigned mask = insn.rs2() | (insn.funct3() << 5);
-  unsigned cnt = 0;
-  for (unsigned s = 0; s < 8; s++)
-    if (mask & (1u << s)) cnt++;
-  if (cnt > 4 || base + cnt > 32) tex_illegal(insn);
-  if (aux & 2) g_spr_busy &= ~(1u << bank);  // sync wait (see above)
-  unsigned k = 0;
-  for (unsigned s = 0; s < 8; s++) {
-    if (!(mask & (1u << s))) continue;
-    if (aux & 1)
-      p->get_state()->XPR.write(base + k,
-                                (reg_t)(int32_t)g_spr[bank * 8 + s]);
-    else
-      g_spr[bank * 8 + s] = (uint32_t)p->get_state()->XPR[base + k];
-    k++;
-  }
+  const unsigned base = insn.rs1();
+  if (base > 29) tex_illegal(insn);
+  if (aux & 1)  // wait form: stall until the target triple is idle
+    for (unsigned b = base; b < base + 3; b++)
+      g_spr_busy &= ~(1u << b);
+  spr_flush_window(p);
+  g_spr_base = base;
+  spr_load_window(p);
   return pc + 4;
 }
 
@@ -473,6 +521,9 @@ reg_t do_sprpp(processor_t* p, insn_t insn, reg_t pc) {
   if (insn.funct3() > 1 || aux > 1 || insn.rd() != 0 ||
       insn.rs2() != 0 || bank + aux + 1 > 32)
     tex_illegal(insn);
+  // Landing 3: push reads canonical g_spr and pop overwrites
+  // it; reconcile the window cache on both sides.
+  spr_flush_window(p);
   const unsigned nbanks = aux + 1;
   auto* mmu = p->get_mmu();
   reg_t sp = p->get_state()->XPR[2];
@@ -490,6 +541,7 @@ reg_t do_sprpp(processor_t* p, insn_t insn, reg_t pc) {
         g_spr[(bank + b) * 8 + s] = mmu->load<uint32_t>(addr);
     p->get_state()->XPR.write(2, sp + 32 * nbanks);
   }
+  spr_load_window(p);
   return pc + 4;
 }
 
@@ -501,9 +553,9 @@ reg_t do_sprpp(processor_t* p, insn_t insn, reg_t pc) {
 // register, rs2 the lod register (size only); aux must be 0.
 // size packs width | height<<16 into rd and depth | levels<<16
 // into rd+1, levels writes the level count, samples the sample
-// count. This model's descriptor record carries no sample
-// count, so dquery.samples traps here -- a scope limit of the
-// oracle's descriptor model, recorded in the landing record.
+// count from the descriptor record's samples field (grill
+// item 4, ruled 2026-12-14: the record carries the count; see
+// img_desc_t).
 reg_t do_dquery(processor_t* p, insn_t insn, reg_t pc) {
   uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
   if (funct7 != 0x08) tex_illegal(insn);
@@ -529,8 +581,8 @@ reg_t do_dquery(processor_t* p, insn_t insn, reg_t pc) {
     }
     p->get_state()->XPR.write(rd, (reg_t)(uint32_t)result);
     p->get_state()->XPR.write(rd + 1, (reg_t)(uint32_t)(result >> 32));
-  } else {  // samples: no sample count in this descriptor model
-    tex_illegal(insn);
+  } else {  // samples
+    p->get_state()->XPR.write(rd, (reg_t)d0.samples);
   }
   return pc + 4;
 }
@@ -547,7 +599,9 @@ constexpr uint32_t kResidentCode = 1u;
 // the residency writeback at destination bank slot 4. Landing
 // 2 bank model: the rd field is the destination SPR bank and
 // the rs2 field the source SPR bank; the sampler handle rides
-// the fixed staging register x7 (t2) by convention. This
+// the fixed staging register x7 (t2) -- a translator convention
+// in Landing 2, pinned architecturally by grill item 3 (user
+// ruling, 2026-12-14, folded into Landing 3). This
 // model's scope is 2D targets, whose layouts never cross slot
 // 7 (u, v, lod at source slots 0, 1, 2), so the
 // destination-second-bank aux flag is out of scope here; the
@@ -598,6 +652,10 @@ reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
   if (d0.format != 1 || d0.target != 2 || d0.tiling != 0) tex_illegal(insn);
   if (d0.levels == 0) tex_illegal(insn);
   int levels = d0.levels;
+
+  // Landing 3: the window cache may hold newer source-bank
+  // values than g_spr; flush before the canonical reads below.
+  spr_flush_window(p);
 
   // Read the source bank's slots BEFORE writing results:
   // u/v at slots 0/1, the lod at slot 2 (the packed position
@@ -677,6 +735,7 @@ reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
             (unsigned long long)img_handle, (unsigned long long)samp_handle,
             u_bits, v_bits, lod_bits_in, bits[0], bits[1], bits[2], bits[3]);
   }
+  spr_sync_bank(p, dbank);  // Landing 3: dst bank may be mapped
   return pc + 4;
 }
 
@@ -1019,10 +1078,10 @@ class xlgpu_t : public extension_t {
       // traps the remaining forms per-form, as their tex
       // counterparts do.
       {0x0A00002B, 0x3E00007F, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex, do_stex},
-      // spr transfer group (2026-12-08): (funct7 & 0x1F) == 0x06
-      // on custom-1; executed since Landing 2 -- do_sprx moves
-      // the masked slot group between the GPRs and one SPR bank.
-      {0x0C00002B, 0x3E00007F, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx, do_sprx},
+      // spr window switch group (Landing 3): (funct7 & 0x1F)
+      // == 0x06 on custom-1 -- do_sprmap remaps the GPR window
+      // (the retired transfer group's tag, reused).
+      {0x0C00002B, 0x3E00007F, do_sprmap, do_sprmap, do_sprmap, do_sprmap, do_sprmap, do_sprmap, do_sprmap, do_sprmap},
       // spr push/pop group (2026-12-08): (funct7 & 0x1F) == 0x07
       // on custom-1; executed since Landing 2 -- do_sprpp moves
       // 1-2 banks through the stack (x2).
@@ -1069,15 +1128,15 @@ class xlgpu_t : public extension_t {
       new disasm_insn_t("stex.gather", 0x0A00302B, 0x3E00707F, {}),
       new disasm_insn_t("stex.fetch", 0x0A00402B, 0x3E00707F, {}),
       new disasm_insn_t("stex.load", 0x0A00502B, 0x3E00707F, {}),
-      // spr groups (2026-12-08): the transfer forms are told apart
-      // by aux (funct7 bits [6:5]), so their masks cover the whole
-      // funct7 and leave funct3 (mask[7:5] payload) don't-care;
-      // push/pop follow the iatom family pattern (funct3 names the
-      // op, aux = bank count is don't-care in the name).
-      new disasm_insn_t("spr.st", 0x0C00002B, 0xFE00007F, {}),
-      new disasm_insn_t("spr.ld", 0x4C00002B, 0xFE00007F, {}),
-      new disasm_insn_t("spr.st.sync", 0x8C00002B, 0xFE00007F, {}),
-      new disasm_insn_t("spr.ld.sync", 0xCC00002B, 0xFE00007F, {}),
+      // spr groups: the switch forms are told apart by the
+      // wait bit (aux bit0), so their masks cover the whole
+      // funct7; the divergent marker (aux bit1) does not change
+      // the name. push/pop follow the iatom family pattern
+      // (funct3 names the op, aux = bank count is don't-care).
+      new disasm_insn_t("spr.map", 0x0C00002B, 0xFE00007F, {}),
+      new disasm_insn_t("spr.map.sync", 0x4C00002B, 0xFE00007F, {}),
+      new disasm_insn_t("spr.map", 0x8C00002B, 0xFE00007F, {}),
+      new disasm_insn_t("spr.map.sync", 0xCC00002B, 0xFE00007F, {}),
       new disasm_insn_t("spr.push", 0x0E00002B, 0x3E00707F, {}),
       new disasm_insn_t("spr.pop", 0x0E00102B, 0x3E00707F, {}),
       new disasm_insn_t("dquery.size", 0x1000002B, 0x3E00707F, {}),
@@ -1132,6 +1191,8 @@ class xlgpu_t : public extension_t {
     add(0x8E0, 32); // lgpu.warpwidth
     add(0x8E1, 2);  // lgpu.stage (CS: harness is stage-neutral)
     add(0x8E2, 0);  // lgpu.slmsize
+    // lgpu.sprmap (Landing 3): live mapping state, not a constant.
+    csrs.push_back(std::make_shared<xlgpu_sprmap_csr_t>(&proc, 0x8DA));
     // Harness-only capture pointer (not an ISA CSR).
     csrs.push_back(std::make_shared<xlgpu_capture_csr_t>(&proc, 0x8F0));
     // Harness-only descriptor-table launch state (S3, not ISA CSRs).
@@ -1144,7 +1205,7 @@ class xlgpu_t : public extension_t {
     return csrs;
   }
 
-  void reset(processor_t&) override { g_dead = false; }
+  void reset(processor_t&) override { g_dead = false; g_spr_base = 0; }
 };
 
 REGISTER_EXTENSION(lgpu, []() { static xlgpu_t ext; return &ext; })

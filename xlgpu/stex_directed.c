@@ -3,8 +3,9 @@
 // un-reservation ruling: per-form scope mirrors tex exactly.
 //   CASE 1: stex.sample      (funct3 0) executes: texel written
 //           to destination bank slots 0..3, residency (resident
-//           constant 1) to destination slot 4 (Landing 2 bank
-//           model; operands stage in source bank 0).
+//           constant 1) to destination slot 4 (Landing 3 bank
+//           model; operands stage through the window into
+//           source bank 3, results land in bank 5).
 //   CASE 2: stex.sample.lod  (funct3 1) executes: the lod input
 //           at source slot 2 is consumed; the residency write
 //           lands at destination slot 4 as in case 1.
@@ -98,28 +99,41 @@ int main(void) {
   uint32_t pre = 0;            // lod input 0.0f at source slot 2
 #endif
   uint32_t r0, r1, r2, r3, r4;
-  // Landing 2: handles in a0 (rs1) and t2 (the fixed sampler
-  // staging register); u/v/lod stage into SPR source bank 0;
-  // results read back from destination bank 2 with spr.ld.sync,
-  // the residency code from destination slot 4 into t3.
+  // Landing 3: handles in t1 (rs1) and t2 (the sampler
+  // register, pinned by grill item 3); u/v/lod stage through
+  // the window into SPR source bank 3; results and the
+  // residency code are read from destination bank 5's window
+  // slots before switching home. Values move through memory
+  // via a pointer normalized into t0 (the spr_directed.c
+  // discipline: a switch rewrites x8..x31).
+  static uint32_t io[8];
+  io[0] = ub;
+  io[1] = vb;
+  io[2] = pre;
   __asm__ volatile(
-      "mv a0, zero\n\tmv t2, zero\n\t"
-      "mv s8, %[ub]\n\tmv s9, %[vb]\n\tmv t3, %[pre]\n\t"
-      ".word 0x0C300C2Bu\n\t"  // spr.st      bank0 base24 mask 0x03
-      ".word 0x0C400E2Bu\n\t"  // spr.st      bank0 base28 mask 0x04
+      "mv t0, %[p]\n\t"
+      "mv t1, zero\n\tmv t2, zero\n\t"
+      ".word 0x0C01802Bu\n\t"  // spr.map b3
+      "lw s0, 0(t0)\n\tlw s1, 4(t0)\n\tlw a0, 8(t0)\n\t"
 #if CASE == 1
-      ".word 0x0A05012Bu\n\t"  // stex.sample     dst=2 rs1=a0 src=0
+      ".word 0x0A3302ABu\n\t"  // stex.sample     dst=5 rs1=t1 src=3
 #else
-      ".word 0x0A05112Bu\n\t"  // stex.sample.lod dst=2 rs1=a0 src=0
+      ".word 0x0A3312ABu\n\t"  // stex.sample.lod dst=5 rs1=t1 src=3
 #endif
-      ".word 0xCCF10C2Bu\n\t"  // spr.ld.sync bank2 base24 mask 0x0F
-      ".word 0xCD010E2Bu\n\t"  // spr.ld.sync bank2 base28 mask 0x10
-      "mv %[r0], s8\n\tmv %[r1], s9\n\t"
-      "mv %[r2], s10\n\tmv %[r3], s11\n\tmv %[r4], t3\n\t"
-      : [r0] "=r"(r0), [r1] "=r"(r1), [r2] "=r"(r2), [r3] "=r"(r3),
-        [r4] "=r"(r4)
-      : [ub] "r"(ub), [vb] "r"(vb), [pre] "r"(pre)
-      : "a0", "t2", "s8", "s9", "s10", "s11", "t3", "memory");
+      "sw s8, 12(t0)\n\tsw s9, 16(t0)\n\tsw s10, 20(t0)\n\tsw s11, 24(t0)\n\t"
+      "sw t3, 28(t0)\n\t"      // residency at bank 5 slot 4 (x28)
+      ".word 0x0C00002Bu\n\t"  // spr.map b0
+      :
+      : [p] "r"(io)
+      : "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+        "s8", "s9", "s10", "s11", "a0", "a1", "a2", "a3",
+        "a4", "a5", "a6", "a7", "t3", "t4", "t5", "t6",
+        "t0", "t1", "t2", "memory");
+  r0 = io[3];
+  r1 = io[4];
+  r2 = io[5];
+  r3 = io[6];
+  r4 = io[7];
   int fails = 0;
   if (r0 != exp[0]) fails++;
   if (r1 != exp[1]) fails++;
@@ -132,18 +146,23 @@ int main(void) {
 int main(void) {
   uint32_t half = 0x3F000000u;  // 0.5f
   __asm__ volatile(
+      "mv t1, zero\n\t"
       "mv s8, %[h]\n\tmv s9, %[h]\n\t"
-      ".word 0x0C300C2Bu\n\t"  // spr.st bank0 base24 mask 0x03
+      ".word 0x0C01802Bu\n\t"  // spr.map b3
+      "mv s0, s8\n\tmv s1, s9\n\t"
 #if CASE == 3
-      ".word 0x8A05312Bu\n\t"  // stex.gather      dst=2 rs1=a0 src=0 aux=2
+      ".word 0x8A3332ABu\n\t"  // stex.gather      dst=5 rs1=t1 src=3 aux=2
 #elif CASE == 4
-      ".word 0x0A05512Bu\n\t"  // stex.load        dst=2 rs1=a0 src=0
+      ".word 0x0A3352ABu\n\t"  // stex.load        dst=5 rs1=t1 src=3
 #else
-      ".word 0x0A05212Bu\n\t"  // stex.sample.bias dst=2 rs1=a0 src=0
+      ".word 0x0A3322ABu\n\t"  // stex.sample.bias dst=5 rs1=t1 src=3
 #endif
       :
       : [h] "r"(half)
-      : "s8", "s9", "memory");
+      : "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+        "s8", "s9", "s10", "s11", "a0", "a1", "a2", "a3",
+        "a4", "a5", "a6", "a7", "t3", "t4", "t5", "t6",
+        "t1", "memory");
   return 0;  // only reached if no trap fired
 }
 #endif

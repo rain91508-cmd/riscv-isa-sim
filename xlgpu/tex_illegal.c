@@ -57,21 +57,26 @@ int main(void) {
   sh = 8;  // misaligned sampler handle
 #endif
   uint32_t half = 0x3F000000u;  // 0.5f
-  // Landing 2: the sampler handle rides t2 (x7); the coords
-  // stage into SPR bank 0 (irrelevant here — every case traps
-  // on a check that fires before the slots are read, except
-  // CASE 2's funct3 check, which fires first of all).
+  // Landing 3: the image handle rides t1 (x6), the sampler
+  // handle t2 (x7); the coords stage through the window into
+  // SPR bank 3 (irrelevant here — every case traps on a check
+  // that fires before the slots are read, except CASE 2's
+  // funct3 check, which fires first of all).
   __asm__ volatile(
-      "mv a0, %[ih]\n\tmv t2, %[sh]\n\t"
+      "mv t1, %[ih]\n\tmv t2, %[sh]\n\t"
       "mv s8, %[h]\n\tmv s9, %[h]\n\t"
-      ".word 0x0C300C2Bu\n\t"  // spr.st bank0 base24 mask 0x03 (u, v)
+      ".word 0x0C01802Bu\n\t"  // spr.map b3
+      "mv s0, s8\n\tmv s1, s9\n\t"
 #if CASE == 2
-      ".word 0x0605212Bu\n\t"  // enc_tex(funct3=2, dst=2, rs1=a0, src=0)
+      ".word 0x063322ABu\n\t"  // enc_tex(funct3=2, dst=5, rs1=t1, src=3)
 #else
-      ".word 0x0605012Bu\n\t"  // enc_tex(funct3=0, dst=2, rs1=a0, src=0)
+      ".word 0x063302ABu\n\t"  // enc_tex(funct3=0, dst=5, rs1=t1, src=3)
 #endif
       :
       : [ih] "r"(ih), [sh] "r"(sh), [h] "r"(half)
-      : "a0", "t2", "s8", "s9", "memory");
+      : "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+        "s8", "s9", "s10", "s11", "a0", "a1", "a2", "a3",
+        "a4", "a5", "a6", "a7", "t3", "t4", "t5", "t6",
+        "t1", "t2", "memory");
   return 0;  // only reached if no trap fired
 }

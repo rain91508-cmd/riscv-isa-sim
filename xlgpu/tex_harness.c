@@ -94,48 +94,70 @@ int main(void) {
   __asm__ volatile("csrw 0x8f3, %0" ::"r"((uint64_t)(uintptr_t)samp_tab));
   __asm__ volatile("csrw 0x8f4, %0" ::"r"((uint64_t)sizeof(samp_tab)));
 
-  // (c) Directed cases: image handle 0 in a0 (the tex word's
-  // rs1), sampler handle in t2 (x7, the fixed staging register).
-  // Landing 2: coords stage into SPR source bank 0 with spr.st
-  // (u/v at slots 0/1 from s8/s9, the lod at slot 2 from t3),
-  // the tex word names source bank 0 / destination bank 2, and
-  // the results come back with an spr.ld.sync into s8..s11.
+  // (c) Directed cases: image handle 0 in t1 (the tex word's
+  // rs1), sampler handle in t2 (x7, pinned by grill item 3).
+  // Landing 3: coords stage through the GPR window -- spr.map
+  // to base 3, u/v/lod into bank 3's window slots (x8/x9/x10),
+  // the tex word names source bank 3 / destination bank 5,
+  // and the results are read from bank 5's window slots
+  // (x24..x27) before switching home. Values move through
+  // memory via a pointer normalized into t0: a switch
+  // rewrites x8..x31, so no C value may sit in a window
+  // register across one (the spr_directed.c discipline).
+  static uint32_t io[8];
   int fails = 0;
   for (int i = 0; i < TEX_NUM_CASES; i++) {
     const struct tex_case* tc = &tex_cases[i];
-    uint64_t ih = 0, sh = (uint64_t)tc->samp * 16;
-    uint32_t ub = tc->u, vb = tc->v, lb = tc->lod;
     uint32_t r0, r1, r2, r3;
+    io[0] = tc->u;
+    io[1] = tc->v;
+    io[2] = tc->lod;
+    io[3] = (uint32_t)tc->samp * 16;  // sampler handle
     if (tc->is_lod) {
       __asm__ volatile(
-          "mv a0, %[ih]\n\tmv t2, %[sh]\n\t"
-          "mv s8, %[ub]\n\tmv s9, %[vb]\n\tmv t3, %[lb]\n\t"
-          ".word %[stu]\n\t.word %[stl]\n\t"
+          "mv t0, %[p]\n\t"
+          "lw t2, 12(t0)\n\t"      // sampler handle
+          "mv t1, zero\n\t"        // image handle 0
+          ".word %[map3]\n\t"      // spr.map b3
+          "lw s0, 0(t0)\n\t"       // bank 3 slot 0 = u
+          "lw s1, 4(t0)\n\t"       // bank 3 slot 1 = v
+          "lw a0, 8(t0)\n\t"       // bank 3 slot 2 = lod
           ".word %[w]\n\t"
-          ".word %[ldr]\n\t"
-          "mv %[r0], s8\n\tmv %[r1], s9\n\t"
-          "mv %[r2], s10\n\tmv %[r3], s11\n\t"
-          : [r0] "=r"(r0), [r1] "=r"(r1), [r2] "=r"(r2), [r3] "=r"(r3)
-          : [ih] "r"(ih), [sh] "r"(sh), [ub] "r"(ub), [vb] "r"(vb),
-            [lb] "r"(lb), [w] "i"(TEX_WORD_SAMPLE_LOD),
-            [stu] "i"(SPR_WORD_ST_UV), [stl] "i"(SPR_WORD_ST_LOD),
-            [ldr] "i"(SPR_WORD_LD_RES)
-          : "a0", "t2", "s8", "s9", "s10", "s11", "t3", "memory");
+          "sw s8, 16(t0)\n\tsw s9, 20(t0)\n\t"   // bank 5 slots 0..3
+          "sw s10, 24(t0)\n\tsw s11, 28(t0)\n\t"
+          ".word %[map0]\n\t"      // spr.map b0
+          :
+          : [p] "r"(io), [w] "i"(TEX_WORD_SAMPLE_LOD),
+            [map3] "i"(SPR_WORD_MAP_SRC), [map0] "i"(SPR_WORD_MAP_HOME)
+          : "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+            "s8", "s9", "s10", "s11", "a0", "a1", "a2", "a3",
+            "a4", "a5", "a6", "a7", "t3", "t4", "t5", "t6",
+            "t0", "t1", "t2", "memory");
     } else {
       __asm__ volatile(
-          "mv a0, %[ih]\n\tmv t2, %[sh]\n\t"
-          "mv s8, %[ub]\n\tmv s9, %[vb]\n\t"
-          ".word %[stu]\n\t"
+          "mv t0, %[p]\n\t"
+          "lw t2, 12(t0)\n\t"      // sampler handle
+          "mv t1, zero\n\t"        // image handle 0
+          ".word %[map3]\n\t"      // spr.map b3
+          "lw s0, 0(t0)\n\t"       // bank 3 slot 0 = u
+          "lw s1, 4(t0)\n\t"       // bank 3 slot 1 = v
+          "lw a0, 8(t0)\n\t"       // bank 3 slot 2 = lod
           ".word %[w]\n\t"
-          ".word %[ldr]\n\t"
-          "mv %[r0], s8\n\tmv %[r1], s9\n\t"
-          "mv %[r2], s10\n\tmv %[r3], s11\n\t"
-          : [r0] "=r"(r0), [r1] "=r"(r1), [r2] "=r"(r2), [r3] "=r"(r3)
-          : [ih] "r"(ih), [sh] "r"(sh), [ub] "r"(ub), [vb] "r"(vb),
-            [lb] "r"(lb), [w] "i"(TEX_WORD_SAMPLE),
-            [stu] "i"(SPR_WORD_ST_UV), [ldr] "i"(SPR_WORD_LD_RES)
-          : "a0", "t2", "s8", "s9", "s10", "s11", "t3", "memory");
+          "sw s8, 16(t0)\n\tsw s9, 20(t0)\n\t"   // bank 5 slots 0..3
+          "sw s10, 24(t0)\n\tsw s11, 28(t0)\n\t"
+          ".word %[map0]\n\t"      // spr.map b0
+          :
+          : [p] "r"(io), [w] "i"(TEX_WORD_SAMPLE),
+            [map3] "i"(SPR_WORD_MAP_SRC), [map0] "i"(SPR_WORD_MAP_HOME)
+          : "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+            "s8", "s9", "s10", "s11", "a0", "a1", "a2", "a3",
+            "a4", "a5", "a6", "a7", "t3", "t4", "t5", "t6",
+            "t0", "t1", "t2", "memory");
     }
+    r0 = io[4];
+    r1 = io[5];
+    r2 = io[6];
+    r3 = io[7];
     tex_results[i][0] = r0;
     tex_results[i][1] = r1;
     tex_results[i][2] = r2;
