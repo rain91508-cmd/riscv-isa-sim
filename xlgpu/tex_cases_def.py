@@ -32,7 +32,9 @@ SAMPLERS = [
 def ctr(i, dim):
     return (i + 0.5) / dim
 
-# (name, is_lod, sampler_idx, u, v, lod)
+# (name, is_lod, sampler_idx, u, v, lod[, minlod]) -- the optional
+# 7th field stages the min-lod operand under the aux MINLOD flag
+# (ruling, 2026-12-14): slot 2 for sample, slot 3 for sample.lod.
 CASES = [
     ("nn_center_10_20",      0, 0, ctr(10, 256), ctr(20, 256), 0.0),
     ("nn_center_100_37",     0, 0, ctr(100, 256), ctr(37, 256), 0.0),
@@ -72,4 +74,14 @@ CASES = [
     ("repeat_nn_v+1",        0, 0, ctr(10, 256), 1.0 + ctr(20, 256), 0.0),
     ("tri_lod2.5",           1, 1, ctr(6, 32), ctr(30, 32), 2.5),
     ("ll_midy",              0, 1, ctr(10, 256), 21 / 256, 0.0),
+    # Min-lod operand cases: the clamp must be LIVE -- each
+    # result differs from the same case without the operand
+    # (compare ll_center / tri_lod* at the unstaged lod), except
+    # minlod_below_noop, whose floor sits under the staged lod
+    # and must change nothing.
+    ("minlod_lod0_to_L2",    1, 1, ctr(25, 64), ctr(12, 64), 0.0, 2.0),
+    ("minlod_sample_to_L1",  0, 1, ctr(50, 128), ctr(25, 128), 0.0, 1.0),
+    ("minlod_frac_tri",      1, 1, ctr(50, 128), ctr(25, 128), 0.0, f32(1.5)),
+    ("minlod_nn_lod0_to_L2", 1, 0, ctr(13, 64), ctr(60, 64), 0.0, 2.0),
+    ("minlod_below_noop",    1, 1, ctr(13, 64), ctr(60, 64), 2.0, 0.5),
 ]

@@ -26,8 +26,9 @@ def main():
         print('COUNT MISMATCH: %d tex lines vs %d cases' % (len(got), len(CASES)))
         fails += 1
     for i, (case, g) in enumerate(zip(CASES, got)):
-        name, is_lod, si, u, v, lod = case
-        exp = expected(SAMPLERS[si], u, v, lod, bool(is_lod))
+        case = tuple(case) + (None,) * (7 - len(case))
+        name, is_lod, si, u, v, lod, minlod = case
+        exp = expected(SAMPLERS[si], u, v, lod, bool(is_lod), minlod)
         ok = (g[0] == ('sample.lod' if is_lod else 'sample')
               and g[1] == si * 16 and g[2] == fbits(u) and g[3] == fbits(v)
               and g[5] == exp)

@@ -38,6 +38,8 @@ def main():
     out.append('#include <stdint.h>')
     out.append('#define TEX_WORD_SAMPLE 0x%08Xu' % lgpu_isa.enc_tex(0, DST_BANK, RS1, SRC_BANK, 0))
     out.append('#define TEX_WORD_SAMPLE_LOD 0x%08Xu' % lgpu_isa.enc_tex(1, DST_BANK, RS1, SRC_BANK, 0))
+    out.append('#define TEX_WORD_SAMPLE_MINLOD 0x%08Xu' % lgpu_isa.enc_tex(0, DST_BANK, RS1, SRC_BANK, lgpu_isa.TEX_AUX_MINLOD))
+    out.append('#define TEX_WORD_SAMPLE_LOD_MINLOD 0x%08Xu' % lgpu_isa.enc_tex(1, DST_BANK, RS1, SRC_BANK, lgpu_isa.TEX_AUX_MINLOD))
     # SPR staging words for the harness (Landing 3): the
     # window switches that bracket the tex word -- map the
     # source/destination triple (base = SRC_BANK) before, and
@@ -51,12 +53,15 @@ def main():
     for s in SAMPLERS:
         out.append('  {%s},' % ', '.join('0x%02x' % c for c in samp_bytes(s)))
     out.append('};')
-    out.append('struct tex_case { uint32_t u, v, lod; uint8_t is_lod, samp; uint32_t exp[4]; };')
+    out.append('struct tex_case { uint32_t u, v, lod, minlod; uint8_t is_lod, samp, has_minlod, pad; uint32_t exp[4]; };')
     out.append('static const struct tex_case tex_cases[TEX_NUM_CASES] = {')
-    for name, is_lod, si, u, v, lod in CASES:
-        exp = expected(SAMPLERS[si], u, v, lod, bool(is_lod))
-        out.append('  {0x%08Xu, 0x%08Xu, 0x%08Xu, %d, %d, {%s}},  // %s' % (
-            fbits(u), fbits(v), fbits(lod), is_lod, si,
+    for case in CASES:
+        case = tuple(case) + (None,) * (7 - len(case))
+        name, is_lod, si, u, v, lod, minlod = case
+        exp = expected(SAMPLERS[si], u, v, lod, bool(is_lod), minlod)
+        out.append('  {0x%08Xu, 0x%08Xu, 0x%08Xu, 0x%08Xu, %d, %d, %d, 0, {%s}},  // %s' % (
+            fbits(u), fbits(v), fbits(lod), fbits(minlod or 0.0), is_lod, si,
+            1 if minlod is not None else 0,
             ', '.join('0x%08Xu' % e for e in exp), name))
     out.append('};')
     sys.stdout.write('\n'.join(out) + '\n')

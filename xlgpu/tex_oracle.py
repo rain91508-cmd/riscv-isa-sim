@@ -17,7 +17,10 @@ Sampling rules mirrored (gallium lp_bld_sample_soa.c expression order):
   bilinear = lerp(wy, lerp(wx, c00, c01), lerp(wx, c10, c11))
   texel value = byte / 255.0f (float32)
 LOD: sample -> 0; sample.lod -> lod + lod_bias clamped to
-[min_lod_x16/16, max_lod_x16/16]; level/filter selection as in the
+[min_lod_x16/16, max_lod_x16/16]; a staged min-lod operand
+(the aux MINLOD flag) then raises the lod floor -- lod =
+max(lod, operand) -- applied last, as in gallivm's lod
+selector and in xlgpu.cc; level/filter selection as in the
 extlib block comment (mag for lod <= 0, mip NONE/NEAREST/LINEAR rules).
 """
 import math
@@ -166,9 +169,10 @@ def sample_level(level, filt, samp, u, v):
         out.append(lerp(wy, lerp(wx, c00, c01), lerp(wx, c10, c11)))
     return out
 
-def expected(samp, u, v, lod_in, is_lod):
+def expected(samp, u, v, lod_in, is_lod, minlod=None):
     """samp: dict with wrap_s/wrap_t/min_filter/mag_filter/mip_filter/
     lod_bias(float)/min_lod_x16/max_lod_x16. u, v, lod_in: f32 values.
+    minlod: the staged min-lod operand (f32) or None.
     Returns [r, g, b, a] f32 bit patterns."""
     if not is_lod:
         lod = 0.0
@@ -180,6 +184,8 @@ def expected(samp, u, v, lod_in, is_lod):
             lod = lo
         if lod > hi:
             lod = hi
+    if minlod is not None and lod < minlod:
+        lod = minlod
     if lod <= 0.0:
         out = sample_level(0, samp['mag_filter'], samp, u, v)
     elif samp['mip_filter'] == MIP_NONE:

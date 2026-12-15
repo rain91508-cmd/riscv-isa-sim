@@ -104,7 +104,9 @@ int main(void) {
   // memory via a pointer normalized into t0: a switch
   // rewrites x8..x31, so no C value may sit in a window
   // register across one (the spr_directed.c discipline).
-  static uint32_t io[8];
+  // Min-lod cases stage the operand at slot 2 (sample) or
+  // slot 3 (sample.lod) and use the MINLOD-flagged tex words.
+  static uint32_t io[12];
   int fails = 0;
   for (int i = 0; i < TEX_NUM_CASES; i++) {
     const struct tex_case* tc = &tex_cases[i];
@@ -113,8 +115,50 @@ int main(void) {
     io[1] = tc->v;
     io[2] = tc->lod;
     io[3] = (uint32_t)tc->samp * 16;  // sampler handle
-    if (tc->is_lod) {
-      __asm__ volatile(
+    io[8] = tc->minlod;
+    if (tc->has_minlod && tc->is_lod) {
+__asm__ volatile(
+          "mv t0, %[p]\n\t"
+          "lw t2, 12(t0)\n\t"      // sampler handle
+          "mv t1, zero\n\t"        // image handle 0
+          ".word %[map3]\n\t"      // spr.map b3
+          "lw s0, 0(t0)\n\t"       // bank 3 slot 0 = u
+          "lw s1, 4(t0)\n\t"       // bank 3 slot 1 = v
+          "lw a0, 8(t0)\n\t"       // bank 3 slot 2 = lod
+          "lw a1, 32(t0)\n\t"      // bank 3 slot 3 = minlod
+          ".word %[w]\n\t"
+          "sw s8, 16(t0)\n\tsw s9, 20(t0)\n\t"   // bank 5 slots 0..3
+          "sw s10, 24(t0)\n\tsw s11, 28(t0)\n\t"
+          ".word %[map0]\n\t"      // spr.map b0
+          :
+          : [p] "r"(io), [w] "i"(TEX_WORD_SAMPLE_LOD_MINLOD),
+            [map3] "i"(SPR_WORD_MAP_SRC), [map0] "i"(SPR_WORD_MAP_HOME)
+          : "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+            "s8", "s9", "s10", "s11", "a0", "a1", "a2", "a3",
+            "a4", "a5", "a6", "a7", "t3", "t4", "t5", "t6",
+            "t0", "t1", "t2", "memory");
+    } else if (tc->has_minlod) {
+__asm__ volatile(
+          "mv t0, %[p]\n\t"
+          "lw t2, 12(t0)\n\t"      // sampler handle
+          "mv t1, zero\n\t"        // image handle 0
+          ".word %[map3]\n\t"      // spr.map b3
+          "lw s0, 0(t0)\n\t"       // bank 3 slot 0 = u
+          "lw s1, 4(t0)\n\t"       // bank 3 slot 1 = v
+          "lw a0, 32(t0)\n\t"       // bank 3 slot 2 = minlod
+          ".word %[w]\n\t"
+          "sw s8, 16(t0)\n\tsw s9, 20(t0)\n\t"   // bank 5 slots 0..3
+          "sw s10, 24(t0)\n\tsw s11, 28(t0)\n\t"
+          ".word %[map0]\n\t"      // spr.map b0
+          :
+          : [p] "r"(io), [w] "i"(TEX_WORD_SAMPLE_MINLOD),
+            [map3] "i"(SPR_WORD_MAP_SRC), [map0] "i"(SPR_WORD_MAP_HOME)
+          : "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+            "s8", "s9", "s10", "s11", "a0", "a1", "a2", "a3",
+            "a4", "a5", "a6", "a7", "t3", "t4", "t5", "t6",
+            "t0", "t1", "t2", "memory");
+    } else if (tc->is_lod) {
+__asm__ volatile(
           "mv t0, %[p]\n\t"
           "lw t2, 12(t0)\n\t"      // sampler handle
           "mv t1, zero\n\t"        // image handle 0
@@ -134,7 +178,7 @@ int main(void) {
             "a4", "a5", "a6", "a7", "t3", "t4", "t5", "t6",
             "t0", "t1", "t2", "memory");
     } else {
-      __asm__ volatile(
+__asm__ volatile(
           "mv t0, %[p]\n\t"
           "lw t2, 12(t0)\n\t"      // sampler handle
           "mv t1, zero\n\t"        // image handle 0

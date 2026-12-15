@@ -603,17 +603,25 @@ constexpr uint32_t kResidentCode = 1u;
 // in Landing 2, pinned architecturally by grill item 3 (user
 // ruling, 2026-12-14, folded into Landing 3). This
 // model's scope is 2D targets, whose layouts never cross slot
-// 7 (u, v, lod at source slots 0, 1, 2), so the
-// destination-second-bank aux flag is out of scope here; the
-// source flag is accepted (it asserts a two-bank layout the
-// reads below never reach). The destination bank's busy bit is
-// set for the duration of the op (synchronous execution).
+// 7 (u, v, lod at source slots 0, 1, 2). The aux source flag
+// is accepted (it asserts a two-bank layout the reads below
+// never reach). Aux bit 1 is the min-lod-staged flag for
+// these sampled forms (user ruling, 2026-12-14; it was the
+// destination-second-bank flag, a case that cannot occur for
+// tex, every result being <= 5 slots in the one destination
+// bank): when set, the min-lod operand is staged at the slot
+// after the lod position (slot 2 for sample, slot 3 for
+// sample.lod -- this model stages no comparator) and raises
+// the lod's floor, applied after the sampler-state clamp,
+// mirroring gallivm's lod selector. The destination bank's
+// busy bit is set for the duration of the op (synchronous
+// execution).
 reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
   uint32_t funct3 = insn.funct3();
   uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
-  if ((funct7 & 0x1F) != (sparse ? 0x05u : 0x03u) ||
-      ((funct7 >> 5) & 2) != 0)
+  if ((funct7 & 0x1F) != (sparse ? 0x05u : 0x03u))
     tex_illegal(insn);
+  const bool minlod_staged = ((funct7 >> 5) & 2) != 0;
   if (funct3 != 0 && funct3 != 1) tex_illegal(insn);  // S3 scope only
   unsigned dbank = insn.rd();
   unsigned sbank = insn.rs2();
@@ -659,7 +667,10 @@ reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
 
   // Read the source bank's slots BEFORE writing results:
   // u/v at slots 0/1, the lod at slot 2 (the packed position
-  // after the two spatial coordinates, slot table section 2).
+  // after the two spatial coordinates, slot table section 2);
+  // the min-lod operand, when the aux flag stages it, at slot
+  // 2 for sample (whose lod is the 0 convention) or slot 3
+  // for sample.lod.
   uint32_t u_bits = g_spr[sbank * 8 + 0];
   uint32_t v_bits = g_spr[sbank * 8 + 1];
   uint32_t lod_bits_in = g_spr[sbank * 8 + 2];
@@ -677,6 +688,12 @@ reg_t tex_sample_exec(processor_t* p, insn_t insn, reg_t pc, bool sparse) {
     float hi = (float)s.max_lod_x16 / 16.0f;
     if (lod < lo) lod = lo;
     if (lod > hi) lod = hi;
+  }
+  if (minlod_staged) {
+    uint32_t ml_bits = g_spr[sbank * 8 + (funct3 == 0 ? 2 : 3)];
+    float min_lod;
+    memcpy(&min_lod, &ml_bits, 4);
+    if (lod < min_lod) lod = min_lod;
   }
 
   float out[4];
