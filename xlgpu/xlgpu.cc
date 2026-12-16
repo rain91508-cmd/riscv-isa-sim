@@ -16,6 +16,13 @@
 //   rtwrite:  custom-1, funct7=0x02, funct3=0; rs1 = x-reg holding the
 //             RT index, rd-field = first of 4 consecutive x-regs (r,g,b,a)
 //   zwrite:   custom-1, funct7=0x02, funct3=1; rd-field = depth x-reg
+//   fbfetch:  custom-1, funct7=0x02, funct3=2; rs1 = x-reg holding the
+//             attachment selector, rs2 = x-reg holding the sample
+//             index, rd-field = first of 4 consecutive x-regs receiving
+//             the texel (gates item 5). Decoded and disassembled, but
+//             the harness carries no render-target state to fetch
+//             from: execution raises illegal-instruction (see
+//             do_fbfetch).
 //   tex.sample / tex.sample.lod (S3): custom-1 tex group below.
 //   stex.sample / stex.sample.lod: custom-1 stex group (tag 0x05),
 //             same executed scope as tex, plus the residency
@@ -215,6 +222,17 @@ reg_t do_zwrite(processor_t* p, insn_t insn, reg_t pc) {
     capture_store(p, 28, bits);
   }
   return pc + 4;
+}
+
+reg_t do_fbfetch(processor_t* p, insn_t insn, reg_t pc) {
+  (void)p; (void)pc;
+  // Framebuffer fetch (gates item 5): the fetch is serviced from
+  // the draw's render-target state, which this harness does not
+  // model (rtwrite/zwrite above are capture-only). The encoding is
+  // pinned and decoded so a program containing it is recognized;
+  // executing it here raises illegal-instruction, the same
+  // treatment as a tex op with no launch state.
+  throw trap_illegal_instruction(insn.bits());
 }
 
 // ---------------------------------------------------------------------------
@@ -1079,6 +1097,7 @@ class xlgpu_t : public extension_t {
       // rtwrite / zwrite: funct7=0x02, funct3 0/1, opcode custom-1.
       {0x0400002B, 0xFE00707F, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite},
       {0x0400102B, 0xFE00707F, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite},
+      {0x0400202B, 0xFE00707F, do_fbfetch, do_fbfetch, do_fbfetch, do_fbfetch, do_fbfetch, do_fbfetch, do_fbfetch, do_fbfetch},
       // interp (M1): funct7=0x01, opcode custom-1; attr/mode are in
       // the mask's don't-care field and validated in do_interp.
       {0x0200002B, 0xFE00007F, do_interp, do_interp, do_interp, do_interp, do_interp, do_interp, do_interp, do_interp},
@@ -1129,6 +1148,7 @@ class xlgpu_t : public extension_t {
       new disasm_insn_t("endpgm", 0x0600100B, 0xFE00707F, {}),
       new disasm_insn_t("rtwrite", 0x0400002B, 0xFE00707F, {}),
       new disasm_insn_t("zwrite", 0x0400102B, 0xFE00707F, {}),
+      new disasm_insn_t("fbfetch", 0x0400202B, 0xFE00707F, {}),
       new disasm_insn_t("interp", 0x0200002B, 0xFE00007F, {}),
       new disasm_insn_t("tex.sample", 0x0600002B, 0x3E00707F, {}),
       new disasm_insn_t("iatom.add", 0x0800002B, 0x3E00707F, {}),
