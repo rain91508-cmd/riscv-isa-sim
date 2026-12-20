@@ -46,7 +46,8 @@
 //         primid 0x8D2, sampleid 0x8D3, facing 0x8D4, helper 0x8D5,
 //         vertexid 0x8D6, instanceid 0x8D7, baseinstance 0x8D8,
 //         viewindex 0x8D9, warpwidth 0x8E0,
-//         stage 0x8E1, slmsize 0x8E2.
+//         stage 0x8E1, slmsize 0x8E2,
+//         samplemaskin 0x8DB, clock.lo 0x8DC, clock.hi 0x8DD.
 //
 // Semantics (documented gaps vs the warp ISA in README.md):
 //   setrecon: no-op (no divergence in a single thread).
@@ -73,6 +74,7 @@
 #include "mmu.h"
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <cstring>
 #include <cstdint>
 #include "trap.h"
@@ -96,6 +98,27 @@ class xlgpu_sprmap_csr_t : public csr_t {
   reg_t read() const noexcept override { return g_spr_base; }
  protected:
   bool unlogged_write(const reg_t) noexcept override { return false; }
+};
+
+// The shader clock CSRs (lgpu.clock.lo/hi, 0x8DC/0x8DD;
+// xlate-smalls): the host monotonic clock in nanoseconds -- the
+// same quantity the native JIT's get_time_hook returns
+// (os_time_get_nano) and the Mesa shims serve -- read live as
+// two 32-bit halves.
+class xlgpu_clock_csr_t : public csr_t {
+ public:
+  xlgpu_clock_csr_t(processor_t* proc, reg_t addr, bool hi)
+      : csr_t(proc, addr), hi(hi) {}
+  reg_t read() const noexcept override {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return hi ? (reg_t)(ns >> 32) : (reg_t)(uint32_t)ns;
+  }
+ protected:
+  bool unlogged_write(const reg_t) noexcept override { return false; }
+ private:
+  const bool hi;
 };
 
 class xlgpu_const_csr_t : public csr_t {
@@ -299,6 +322,7 @@ reg_t do_fbfetch(processor_t* p, insn_t insn, reg_t pc) {
 // kernel's own arithmetic); they reset to lane-0 / workgroup-0.
 reg_t g_tid_x = 0, g_tid_y = 0, g_tid_z = 0;
 reg_t g_wgid_x = 0, g_wgid_y = 0, g_wgid_z = 0;
+reg_t g_samplemaskin = 0;  // FS launch state (CSR 0x8DB, xlate-smalls)
 
 reg_t g_imgtab_base = 0, g_imgtab_bytes = 0;
 reg_t g_samptab_base = 0, g_samptab_bytes = 0;
@@ -1228,6 +1252,12 @@ class xlgpu_t : public extension_t {
     add(0x8E0, 32); // lgpu.warpwidth
     add(0x8E1, 2);  // lgpu.stage (CS: harness is stage-neutral)
     add(0x8E2, 0);  // lgpu.slmsize
+    // lgpu.samplemaskin (xlate-smalls): FS launch state the
+    // harness may publish, like the tid/wgid slots above.
+    csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8DB, &g_samplemaskin));
+    // lgpu.clock.lo/hi (xlate-smalls): live host monotonic ns.
+    csrs.push_back(std::make_shared<xlgpu_clock_csr_t>(&proc, 0x8DC, false));
+    csrs.push_back(std::make_shared<xlgpu_clock_csr_t>(&proc, 0x8DD, true));
     // lgpu.sprmap (Landing 3): live mapping state, not a constant.
     csrs.push_back(std::make_shared<xlgpu_sprmap_csr_t>(&proc, 0x8DA));
     // Harness-only capture pointer (not an ISA CSR).
