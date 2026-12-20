@@ -157,6 +157,33 @@ public:
     proc->cosim_set_sc_verdict(verdict);
   }
 
+  // M15: back-annotate a counter CSR value ahead of the step that reads
+  // it (the checker arms it from the CL commit record; see cosim.py
+  // M15).  time is a time_counter_csr_t whose shadow only
+  // time_counter_csr_t::sync() writes -- its unlogged_write refuses, so
+  // put_csr(CSR_TIME) would be a silent no-op; time goes through sync().
+  // cycle/instret are proxies of the mcycle/minstret wide counters,
+  // whose storage put_csr reaches directly (the following step's bump()
+  // skips exactly one increment -- the standard explicit-write
+  // semantics, safe under single-stepping).  The user addresses fold to
+  // the machine counters (0xC00->0xB00, 0xC02->0xB02, 0xC03..0xC1F->
+  // 0xB03..0xB1F); the 0xBxx forms name the machine counters directly.
+  // hpmcounter writes land in the const delegate and are no-ops.
+  void set_counter(uint64_t csr, uint64_t val)
+  {
+    if (csr == 0xC01) {           // time
+      proc->get_state()->time->sync((reg_t)val);
+      return;
+    }
+    int target = -1;
+    if (csr == 0xC00 || csr == 0xB00)      target = 0xB00;  // mcycle
+    else if (csr == 0xC02 || csr == 0xB02) target = 0xB02;  // minstret
+    else if (csr >= 0xC03 && csr <= 0xC1F) target = (int)csr - 0xC00 + 0xB00;
+    else if (csr >= 0xB03 && csr <= 0xB1F) target = (int)csr;
+    if (target >= 0)
+      proc->put_csr(target, (reg_t)val);
+  }
+
   // HTIF polls tohost only inside htif_t::run(), which D7 forbids, so the
   // verdict has to be pulled here.  Same protocol, same decode (>>1).
   void poll_tohost()
@@ -334,6 +361,8 @@ PYBIND11_MODULE(pyspike_cosim, m)
          "(#loads, #stores) logged by the aligned+TLB-hit MMU fast paths")
     .def("set_sc_verdict",     &Cosim::set_sc_verdict, py::arg("verdict"),
          "Inject the TB's store-conditional verdict for the next SC (D19): 1 pass, 0 fail, -1 off.")
+    .def("set_counter",        &Cosim::set_counter,    py::arg("csr"), py::arg("val"),
+         "Back-annotate a counter CSR value before the step that reads it (M15).")
     .def("read_mem",           &Cosim::read_mem,      py::arg("paddr"), py::arg("len"))
     .def("mem_digest",         &Cosim::mem_digest,    py::arg("paddr"), py::arg("len"), py::arg("chunk") = 0)
     .def("halted",             &Cosim::halted)
