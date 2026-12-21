@@ -56,7 +56,8 @@
 //   endpgm:   returns control to the address in ra (the harness exit
 //             path) instead of halting the hart, so the harness can
 //             inspect the capture and exit via tohost with a verdict.
-//   rtwrite/zwrite capture: if the harness programmed the capture
+//   rtwrite/zwrite/stwrite/smaskwrite capture: if the harness
+//             programmed the capture
 //             address through the harness-only writable CSR
 //             lgpu.capture (0x8F0, NOT part of the ISA CSR map), the
 //             record is stored to guest memory there:
@@ -65,6 +66,9 @@
 //               +16 u32 b bits          +20 u32 a bits
 //               +24 u32 zwrite_count    +28 u32 depth bits
 //               +32 u32 dead (kill seen)+36 u32 endpgm_count
+//               +40 u32 stwrite_count   +44 u32 stencil bits
+//               +48 u32 smaskwrite_count +52 u32 word index
+//               +56 u32 mask bits
 //             A structured line is also printed to stdout either way.
 
 #include "insn_macros.h"
@@ -197,8 +201,14 @@ reg_t do_rtwrite(processor_t* p, insn_t insn, reg_t pc) {
 //     f32 w_a0, w_dadx, w_dady; u32 channels, reserved }
 // Evaluation: v = fmaf(dadx, px, a0); v = fmaf(dady, py, v); unless
 // NOPERSPECTIVE, v *= 1/w with w from the same form and an exact
-// divide; FLAT takes a0. Mode bit 0x10, an out-of-range attr, or a
-// missing launch state raise illegal-instruction.
+// divide; FLAT takes a0. An out-of-range attr or a missing launch
+// state raises illegal-instruction. EXPLICIT (mode bit 0x10,
+// xlate B-INTERPIDX) is accepted and evaluated at the base point:
+// this model's launch state carries no sample-position table or
+// center displacement (the same documented fidelity as the
+// CENTROID / AT_SAMPLE bits, which are likewise not displaced
+// here); EXPLICIT with CENTROID is an undefined combination and
+// raises illegal-instruction, as in the interpreters.
 struct interp_launch {
   uint32_t pix_x, pix_y;
   float a0[8], dadx[8], dady[8];
@@ -215,7 +225,7 @@ reg_t do_interp(processor_t* p, insn_t insn, reg_t pc) {
   const uint32_t bits = insn.bits();
   const unsigned attr = ((bits >> 15) & 0x1F) | (((bits >> 12) & 0x7) << 5);
   const unsigned mode = (bits >> 20) & 0x1F;
-  if ((mode & 0x10) || attr >= st.channels)
+  if (((mode & 0x10) && (mode & 0x04)) || attr >= st.channels)
     throw trap_illegal_instruction(insn.bits());
   float v;
   if (mode & 0x02) {  // LGPU_INTERP_MODE_FLAT
@@ -243,6 +253,28 @@ reg_t do_zwrite(processor_t* p, insn_t insn, reg_t pc) {
   if (!g_dead) {
     capture_store(p, 24, capture_load(p, 24) + 1);
     capture_store(p, 28, bits);
+  }
+  return pc + 4;
+}
+
+reg_t do_stwrite(processor_t* p, insn_t insn, reg_t pc) {
+  uint32_t bits = (uint32_t)p->get_state()->XPR[insn.rd()] & 0xFFu;
+  fprintf(stdout, "XLgpu stwrite stencil=0x%08x%s\n", bits, g_dead ? " (dead, suppressed)" : "");
+  if (!g_dead) {
+    capture_store(p, 40, capture_load(p, 40) + 1);
+    capture_store(p, 44, bits);
+  }
+  return pc + 4;
+}
+
+reg_t do_smaskwrite(processor_t* p, insn_t insn, reg_t pc) {
+  uint32_t idx = (uint32_t)p->get_state()->XPR[insn.rs1()];
+  uint32_t bits = (uint32_t)p->get_state()->XPR[insn.rd()];
+  fprintf(stdout, "XLgpu smaskwrite word=%u mask=0x%08x%s\n", idx, bits, g_dead ? " (dead, suppressed)" : "");
+  if (!g_dead) {
+    capture_store(p, 48, capture_load(p, 48) + 1);
+    capture_store(p, 52, idx);
+    capture_store(p, 56, bits);
   }
   return pc + 4;
 }
@@ -1118,10 +1150,13 @@ class xlgpu_t : public extension_t {
       // kill / endpgm: funct7=0x03, funct3 0/1, opcode custom-0.
       {0x0600000B, 0xFE00707F, do_kill, do_kill, do_kill, do_kill, do_kill, do_kill, do_kill, do_kill},
       {0x0600100B, 0xFE00707F, do_endpgm, do_endpgm, do_endpgm, do_endpgm, do_endpgm, do_endpgm, do_endpgm, do_endpgm},
-      // rtwrite / zwrite: funct7=0x02, funct3 0/1, opcode custom-1.
+      // rtwrite / zwrite / fbfetch / stwrite / smaskwrite:
+      // funct7=0x02, funct3 0/1/2/3/4, opcode custom-1.
       {0x0400002B, 0xFE00707F, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite, do_rtwrite},
       {0x0400102B, 0xFE00707F, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite, do_zwrite},
       {0x0400202B, 0xFE00707F, do_fbfetch, do_fbfetch, do_fbfetch, do_fbfetch, do_fbfetch, do_fbfetch, do_fbfetch, do_fbfetch},
+      {0x0400302B, 0xFE00707F, do_stwrite, do_stwrite, do_stwrite, do_stwrite, do_stwrite, do_stwrite, do_stwrite, do_stwrite},
+      {0x0400402B, 0xFE00707F, do_smaskwrite, do_smaskwrite, do_smaskwrite, do_smaskwrite, do_smaskwrite, do_smaskwrite, do_smaskwrite, do_smaskwrite},
       // interp (M1): funct7=0x01, opcode custom-1; attr/mode are in
       // the mask's don't-care field and validated in do_interp.
       {0x0200002B, 0xFE00007F, do_interp, do_interp, do_interp, do_interp, do_interp, do_interp, do_interp, do_interp},
