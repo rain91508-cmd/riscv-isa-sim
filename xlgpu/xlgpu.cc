@@ -629,12 +629,19 @@ reg_t do_sprpp(processor_t* p, insn_t insn, reg_t pc) {
 // into rd+1, levels writes the level count, samples the sample
 // count from the descriptor record's samples field (grill
 // item 4, ruled 2026-12-14: the record carries the count; see
-// img_desc_t).
+// img_desc_t). lodq (B-LODQ, funct3 3) is textureQueryLod:
+// rs2 is the source SPR bank of staged coordinates, the sampler
+// handle rides x7, and the (clamped, computed) lod pair lands
+// at rd/rd+1. This model is a single thread with no quad, so
+// the implicit derivative is the documented single-thread
+// convention of tex.sample (lod 0 before the sampler bias and
+// clamps, descriptor x16 precision); funct3 4..7 are reserved
+// and trap.
 reg_t do_dquery(processor_t* p, insn_t insn, reg_t pc) {
   uint32_t funct7 = (insn.bits() >> 25) & 0x7F;
   if (funct7 != 0x08) tex_illegal(insn);
   const uint32_t funct3 = insn.funct3();
-  if (funct3 > 2) tex_illegal(insn);
+  if (funct3 > 3) tex_illegal(insn);
   if (g_imgtab_bytes == 0) tex_illegal(insn);
   reg_t handle = p->get_state()->XPR[insn.rs1()];
   img_desc_t d0 = tex_read_img_desc(p, insn, handle, 0);
@@ -655,8 +662,63 @@ reg_t do_dquery(processor_t* p, insn_t insn, reg_t pc) {
     }
     p->get_state()->XPR.write(rd, (reg_t)(uint32_t)result);
     p->get_state()->XPR.write(rd + 1, (reg_t)(uint32_t)(result >> 32));
-  } else {  // samples
+  } else if (funct3 == 2) {  // samples
     p->get_state()->XPR.write(rd, (reg_t)d0.samples);
+  } else {  // lodq
+    if (rd + 1 > 31) tex_illegal(insn);
+    if (g_samptab_bytes == 0) tex_illegal(insn);
+    reg_t samp_handle = p->get_state()->XPR[7];
+    if ((samp_handle & 15) != 0 || samp_handle + 16 > g_samptab_bytes)
+      tex_illegal(insn);
+    auto* mmu = p->get_mmu();
+    reg_t sa = g_samptab_base + samp_handle;
+    samp_desc_t s;
+    s.wrap_s = mmu->load<uint8_t>(sa + 0);
+    s.wrap_t = mmu->load<uint8_t>(sa + 1);
+    s.wrap_r = mmu->load<uint8_t>(sa + 2);
+    s.min_filter = mmu->load<uint8_t>(sa + 3);
+    s.mag_filter = mmu->load<uint8_t>(sa + 4);
+    s.mip_filter = mmu->load<uint8_t>(sa + 5);
+    s.compare_func = mmu->load<uint8_t>(sa + 6);
+    s.max_aniso = mmu->load<uint8_t>(sa + 7);
+    uint32_t bias_bits = mmu->load<uint32_t>(sa + 8);
+    memcpy(&s.lod_bias, &bias_bits, 4);
+    s.min_lod_x16 = mmu->load<uint8_t>(sa + 12);
+    s.max_lod_x16 = mmu->load<uint8_t>(sa + 13);
+    if (s.compare_func != 0) tex_illegal(insn);
+    if (s.min_filter > 1 || s.mag_filter > 1 || s.mip_filter > 2)
+      tex_illegal(insn);
+    if (d0.levels == 0) tex_illegal(insn);
+    spr_flush_window(p);
+    // Computed lod: the single-thread implicit-lod convention
+    // (0) plus the sampler lod bias, as in the selector.
+    float computed = s.lod_bias;
+    float lod = computed;
+    float lo = (float)s.min_lod_x16 / 16.0f;
+    float hi = (float)s.max_lod_x16 / 16.0f;
+    // apply_max_lod / apply_min_lod static-state conditions.
+    if (s.mip_filter != 2 || s.min_filter != s.mag_filter) {
+      if (lo != hi) {
+        if (hi < 15.0f && lod > hi) lod = hi;
+        if (lo > 0.0f && lod < lo) lod = lo;
+      }
+    }
+    float clamped;
+    if (s.mip_filter == 2) {  // NONE
+      clamped = 0.0f;
+    } else {
+      if (s.mip_filter == 0)  // NEAREST: round to nearest even
+        lod = nearbyintf(lod);
+      float last = (float)(d0.levels - 1);
+      clamped = lod;
+      if (clamped > last) clamped = last;
+      if (clamped < 0.0f) clamped = 0.0f;
+    }
+    uint32_t clo_bits, comp_bits;
+    memcpy(&clo_bits, &clamped, 4);
+    memcpy(&comp_bits, &computed, 4);
+    p->get_state()->XPR.write(rd, (reg_t)clo_bits);
+    p->get_state()->XPR.write(rd + 1, (reg_t)comp_bits);
   }
   return pc + 4;
 }
@@ -1238,6 +1300,7 @@ class xlgpu_t : public extension_t {
       new disasm_insn_t("dquery.size", 0x1000002B, 0x3E00707F, {}),
       new disasm_insn_t("dquery.levels", 0x1000102B, 0x3E00707F, {}),
       new disasm_insn_t("dquery.samples", 0x1000202B, 0x3E00707F, {}),
+      new disasm_insn_t("dquery.lodq", 0x1000302B, 0x3E00707F, {}),
       new disasm_insn_t("sfu.rcp", 0x4000000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.rsqrt", 0x4200000B, 0xFFF0707F, {}),
       new disasm_insn_t("sfu.sqrt.approx", 0x4400000B, 0xFFF0707F, {}),
