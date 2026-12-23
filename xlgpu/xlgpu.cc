@@ -47,7 +47,8 @@
 //         vertexid 0x8D6, instanceid 0x8D7, baseinstance 0x8D8,
 //         viewindex 0x8D9, warpwidth 0x8E0,
 //         stage 0x8E1, slmsize 0x8E2,
-//         samplemaskin 0x8DB, clock.lo 0x8DC, clock.hi 0x8DD.
+//         samplemaskin 0x8DB, clock.lo 0x8DC, clock.hi 0x8DD,
+//         drawid 0x8DE.
 //
 // Semantics (documented gaps vs the warp ISA in README.md):
 //   setrecon: no-op (no divergence in a single thread).
@@ -355,6 +356,7 @@ reg_t do_fbfetch(processor_t* p, insn_t insn, reg_t pc) {
 reg_t g_tid_x = 0, g_tid_y = 0, g_tid_z = 0;
 reg_t g_wgid_x = 0, g_wgid_y = 0, g_wgid_z = 0;
 reg_t g_samplemaskin = 0;  // FS launch state (CSR 0x8DB, xlate-smalls)
+reg_t g_drawid = 0;  // VS launch state (CSR 0x8DE, Landing 2)
 
 reg_t g_imgtab_base = 0, g_imgtab_bytes = 0;
 reg_t g_samptab_base = 0, g_samptab_bytes = 0;
@@ -1356,6 +1358,9 @@ class xlgpu_t : public extension_t {
     // lgpu.clock.lo/hi (xlate-smalls): live host monotonic ns.
     csrs.push_back(std::make_shared<xlgpu_clock_csr_t>(&proc, 0x8DC, false));
     csrs.push_back(std::make_shared<xlgpu_clock_csr_t>(&proc, 0x8DD, true));
+    // lgpu.drawid (Landing 2): VS launch state the harness may
+    // publish, like samplemaskin above; 0 for a single draw.
+    csrs.push_back(std::make_shared<xlgpu_rw_csr_t>(&proc, 0x8DE, &g_drawid));
     // lgpu.sprmap (Landing 3): live mapping state, not a constant.
     csrs.push_back(std::make_shared<xlgpu_sprmap_csr_t>(&proc, 0x8DA));
     // Harness-only capture pointer (not an ISA CSR).
